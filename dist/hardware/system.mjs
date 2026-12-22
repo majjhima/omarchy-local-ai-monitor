@@ -12,7 +12,8 @@ const KNOWN_AI_PATTERNS = [
     { re: /\b(?:comfyui|stable-diffusion|diffusers|flux)\b/i, kind: "vision" },
     { re: /\b(?:text-embeddings|tei|bge-|rerank|torch|transformers)\b/i, kind: "ml" },
 ];
-const DESKTOP_IGNORE_RE = /^(?:Hyprland|Xwayland|quickshell|omarchy-shell|firefox|chromium|chrome|brave|electron|obsidian|kitty|alacritty|ghostty|foot|waybar|mako|swaync|xdg-desktop-portal|pipewire|wireplumber|kwin|gnome-shell|plasmashell|mpv|vlc|steam|gamescope)$/i;
+const DESKTOP_IGNORE_RE = /^(?:Hyprland|Xwayland|quickshell|omarchy-shell|firefox|chromium|chrome|brave|electron|code|cursor|zed|t3code|obsidian|discord|slack|spotify|kitty|alacritty|ghostty|foot|wezterm|waybar|mako|swaync|walker|rofi|fuzzel|hyprlock|swaybg|xdg-desktop-portal|pipewire|wireplumber|kwin|gnome-shell|plasmashell|mpv|vlc|steam|gamescope)$/i;
+const DESKTOP_CMDLINE_IGNORE_RE = /(?:--type=(?:gpu-process|renderer|utility)|--ozone-platform|\/electron\/|\/chromium\/)/i;
 export function parseMeminfo(content) {
     const values = {};
     const lines = content.split("\n");
@@ -123,7 +124,7 @@ export function parseProcStatus(content) {
 }
 function classifyAiProcess(proc, strayGpuMinBytes) {
     const gpuBytes = proc.vramBytes + proc.gttBytes;
-    if (DESKTOP_IGNORE_RE.test(proc.name)) {
+    if (DESKTOP_IGNORE_RE.test(proc.name) || DESKTOP_CMDLINE_IGNORE_RE.test(proc.command)) {
         return { matched: false, kind: "" };
     }
     // Ignore shells/editors unless they actually hold significant compute GPU memory

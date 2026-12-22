@@ -96,6 +96,16 @@ describe("child-PID rollup, stray AI discovery, and secret redaction", () => {
         rssAnonBytes: 120 * MIB,
         vmRssBytes: 250 * MIB,
       },
+      {
+        pid: 1201,
+        ppid: 1,
+        name: "desktop-app",
+        command: "desktop-app --type=gpu-process --ozone-platform=wayland",
+        vramBytes: 90 * MIB,
+        gttBytes: 40 * MIB,
+        rssAnonBytes: 60 * MIB,
+        vmRssBytes: 110 * MIB,
+      },
     ];
 
     const res = rollupAndClassifyAiProcesses(procs, cfg.endpoints, 64, ["super-secret-key"]);
