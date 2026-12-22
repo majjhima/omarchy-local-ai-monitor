@@ -95,7 +95,7 @@ ShellRoot {
           gpuBreakdown: w.gpuBreakdown, ramBreakdown: w.ramBreakdown,
           slotFill: w.slotFill, pressure: w.pressure, severity: w.severity,
           refreshing: false, busyAction: false, activeTab: w.activeTab,
-          selectedModelIndex: 0
+          selectedModelIndex: 0, pollIntervalSec: w.pollIntervalSec
         })
         if (!content.item) {
           console.log("PREVIEW_ERROR " + popupComponent.errorString())

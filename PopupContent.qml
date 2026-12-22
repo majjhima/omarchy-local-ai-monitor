@@ -47,10 +47,10 @@ FocusScope {
   readonly property var sortedModels: panel.activeEndpoint
     ? Model.sortModelsForDisplay(panel.activeEndpoint.models)
     : []
-  readonly property var processList: panel.snapshot && Array.isArray(panel.snapshot.processes)
+  readonly property var processList: panel.snapshot && panel.snapshot.processes
     ? panel.snapshot.processes
     : []
-  readonly property var endpointList: panel.snapshot && Array.isArray(panel.snapshot.endpoints)
+  readonly property var endpointList: panel.snapshot && panel.snapshot.endpoints
     ? panel.snapshot.endpoints
     : []
   readonly property string lifecycle: panel.activeEndpoint ? panel.activeEndpoint.lifecycle : "stopped"

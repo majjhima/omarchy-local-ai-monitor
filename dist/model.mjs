@@ -514,7 +514,7 @@ export function computeRamBreakdown(system, gpu) {
     };
 }
 export function selectEndpoint(endpoints, selectedId) {
-    if (!Array.isArray(endpoints) || endpoints.length === 0)
+    if (!endpoints || typeof endpoints.length !== "number" || endpoints.length === 0)
         return null;
     if (selectedId) {
         for (let i = 0; i < endpoints.length; i += 1) {
@@ -570,7 +570,15 @@ export function sortModelsForDisplay(models) {
                 return 2;
         }
     };
-    return [...models].sort((a, b) => {
+    const copy = [];
+    if (models && typeof models.length === "number") {
+        for (let i = 0; i < models.length; i += 1) {
+            const m = models[i];
+            if (m)
+                copy.push(m);
+        }
+    }
+    return copy.sort((a, b) => {
         const sr = statusRank(a.status) - statusRank(b.status);
         if (sr !== 0)
             return sr;
@@ -666,8 +674,17 @@ export function computeRecommendedPollSec(snapshot, popupOpen, selectedEndpointI
     if (ep && (ep.lifecycle === "generating" || ep.lifecycle === "loading")) {
         return cfg.pollFastSec;
     }
-    const anyActive = (ep !== null && ep.lifecycle === "ready") ||
-        snapshot.processes.some((p) => p.gpuBytes > 0 || p.rssAnonBytes > 64 * MIB);
+    let hasActiveProc = false;
+    if (snapshot.processes && typeof snapshot.processes.length === "number") {
+        for (let i = 0; i < snapshot.processes.length; i += 1) {
+            const p = snapshot.processes[i];
+            if (p && (p.gpuBytes > 0 || p.rssAnonBytes > 64 * MIB)) {
+                hasActiveProc = true;
+                break;
+            }
+        }
+    }
+    const anyActive = (ep !== null && ep.lifecycle === "ready") || hasActiveProc;
     if (anyActive)
         return cfg.pollActiveSec;
     return cfg.pollIdleSec;
@@ -678,7 +695,17 @@ export function computePollTier(snapshot, popupOpen, selectedEndpointId) {
     const ep = selectEndpoint(snapshot.endpoints, selectedEndpointId);
     if (ep && (ep.lifecycle === "generating" || ep.lifecycle === "loading"))
         return "fast";
-    if ((ep !== null && ep.lifecycle === "ready") || snapshot.processes.some((p) => p.gpuBytes > 0)) {
+    let hasGpuProc = false;
+    if (snapshot.processes && typeof snapshot.processes.length === "number") {
+        for (let i = 0; i < snapshot.processes.length; i += 1) {
+            const p = snapshot.processes[i];
+            if (p && p.gpuBytes > 0) {
+                hasGpuProc = true;
+                break;
+            }
+        }
+    }
+    if ((ep !== null && ep.lifecycle === "ready") || hasGpuProc) {
         return "active";
     }
     return "idle";
