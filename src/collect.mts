@@ -16,9 +16,17 @@ import {
   type MonitorSnapshot,
   normalizeSnapshot,
   type PollTier,
+  shortenModelName,
 } from "./model.mjs";
 import { httpRequest } from "./providers/http.mjs";
-import { loadLocalState, saveLocalState } from "./state.mjs";
+import {
+  appendHistorySample,
+  loadLocalState,
+  saveLocalState,
+  speedCacheKey,
+  toggleFavoriteModel,
+  updateMemoryCache,
+} from "./state.mjs";
 
 export interface CliArgs {
   initConfig: boolean;
@@ -147,7 +155,55 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
 
   const endpoints = await Promise.all(endpointPromises);
 
-  // 5. Persist updated speed cache & counter baselines atomically (best-effort)
+  // 5. Remember observed resident memory for loaded models on local endpoints
+  for (const ep of endpoints) {
+    if (!ep.isLocal || !ep.reachable || ep.activeModelId === "") continue;
+    const activeModel = ep.models.find((m) => m.id === ep.activeModelId && m.status === "loaded");
+    if (!activeModel) continue;
+    let epGpuBytes = 0;
+    let epAnonBytes = 0;
+    for (const p of procSummary.processes) {
+      if (p.endpointId === ep.id) {
+        epGpuBytes += p.gpuBytes;
+        epAnonBytes += p.rssAnonBytes;
+      }
+    }
+    if (epGpuBytes > 0 || epAnonBytes > 0) {
+      const mKey = speedCacheKey(ep.id, activeModel.id, activeModel.ctxSize);
+      const obs = updateMemoryCache(state, mKey, epGpuBytes, epAnonBytes, nowMs);
+      if (obs) {
+        activeModel.observedMemBytes = obs.residentBytes;
+      }
+    }
+  }
+
+  // 6. Append rolling history sample (with real timestamps so QML renders gaps cleanly)
+  const primaryEp = endpoints[0] ?? null;
+  const gpuUsedPercent =
+    gpu.poolTotalBytes > 0 && !gpu.suspended
+      ? Math.round((gpu.poolUsedBytes / gpu.poolTotalBytes) * 1000) / 10
+      : null;
+  const ramUsedPercent =
+    vitals.system.memTotalBytes > 0
+      ? Math.round((vitals.system.memUsedBytes / vitals.system.memTotalBytes) * 1000) / 10
+      : null;
+  let genTokPerSec: number | null = null;
+  if (primaryEp?.reachable) {
+    if (primaryEp.lifecycle === "generating") {
+      genTokPerSec = primaryEp.metrics.genTokPerSec ?? 0;
+    } else if (primaryEp.lifecycle === "ready") {
+      genTokPerSec = 0;
+    }
+  }
+  appendHistorySample(state, {
+    tsMs: nowMs,
+    gpuUsedPercent,
+    ramUsedPercent,
+    genTokPerSec,
+    gpuBusyPercent: gpu.busyPercent,
+  });
+
+  // 7. Persist updated speed/memory cache, favorites, history & counter baselines atomically
   try {
     saveLocalState(state);
   } catch {
@@ -163,6 +219,7 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
     system: vitals.system,
     endpoints,
     processes: procSummary.processes,
+    history: state.history,
     warning: loadedCfg.warning,
     error: "",
   });
@@ -174,6 +231,32 @@ async function main(): Promise<void> {
   if (args.initConfig) {
     const res = initConfigFile();
     process.stdout.write(`${JSON.stringify({ ok: true, ...res })}\n`);
+    return;
+  }
+
+  if (args.action === "toggle-favorite") {
+    const loadedCfg = loadPluginConfig();
+    const ep =
+      loadedCfg.config.endpoints.find((e) => e.id === args.endpointId) ??
+      loadedCfg.config.endpoints[0];
+    const epId = ep ? ep.id : args.endpointId || "local";
+    const modelId = args.modelId.trim();
+    if (!modelId) {
+      process.stdout.write(`${JSON.stringify({ ok: false, message: "Missing model id" })}\n`);
+      return;
+    }
+    const state = loadLocalState();
+    const nowFav = toggleFavoriteModel(state, epId, modelId);
+    saveLocalState(state);
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        favorite: nowFav,
+        message: nowFav
+          ? `Pinned ${shortenModelName(modelId, 32)}`
+          : `Unpinned ${shortenModelName(modelId, 32)}`,
+      })}\n`,
+    );
     return;
   }
 

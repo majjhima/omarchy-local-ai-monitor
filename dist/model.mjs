@@ -141,6 +141,7 @@ export function emptySnapshot() {
         system: emptySystemTelemetry(),
         endpoints: [],
         processes: [],
+        history: [],
         warning: "",
         error: "",
     };
@@ -226,11 +227,31 @@ function normalizeModel(raw) {
         ctxSize: Math.round(nonNeg(obj.ctxSize)),
         params: Math.round(nonNeg(obj.params)),
         sizeBytes: Math.round(nonNeg(obj.sizeBytes)),
+        estimatedMemBytes: Math.round(nonNeg(obj.estimatedMemBytes)),
+        observedMemBytes: Math.round(nonNeg(obj.observedMemBytes)),
+        isFavorite: obj.isFavorite === true,
         inputModalities: normalizeStringArray(obj.inputModalities, 6, 24),
         outputModalities: normalizeStringArray(obj.outputModalities, 6, 24),
         sidecars: normalizeStringArray(obj.sidecars, 6, 32),
         source: normalizeModelSource(obj.source),
         cachedSpeed: normalizeSpeedStats(obj.cachedSpeed),
+    };
+}
+function normalizeHistorySample(raw) {
+    const obj = asRecord(raw);
+    const tsMs = Math.round(nonNeg(obj.tsMs));
+    if (tsMs <= 0)
+        return null;
+    const gpuPct = nullableFiniteNum(obj.gpuUsedPercent);
+    const ramPct = nullableFiniteNum(obj.ramUsedPercent);
+    const genTps = nullableFiniteNum(obj.genTokPerSec);
+    const busyPct = nullableFiniteNum(obj.gpuBusyPercent);
+    return {
+        tsMs,
+        gpuUsedPercent: gpuPct !== null ? clamp(gpuPct, 0, 100) : null,
+        ramUsedPercent: ramPct !== null ? clamp(ramPct, 0, 100) : null,
+        genTokPerSec: genTps !== null && genTps >= 0 ? genTps : null,
+        gpuBusyPercent: busyPct !== null ? clamp(busyPct, 0, 100) : null,
     };
 }
 function normalizeSlot(raw) {
@@ -410,8 +431,8 @@ function normalizeConfig(raw) {
         pollIdleSec: Math.round(clamp(finiteNum(obj.pollIdleSec, def.pollIdleSec), 5, 300)),
         warnGpuPercent: Math.round(clamp(finiteNum(obj.warnGpuPercent, def.warnGpuPercent), 50, 99)),
         urgentGpuPercent: Math.round(clamp(finiteNum(obj.urgentGpuPercent, def.urgentGpuPercent), 60, 100)),
-        warnRamAvailableGib: clamp(finiteNum(obj.warnRamAvailableGib, def.warnRamAvailableGib), 1, 64),
-        urgentRamAvailableGib: clamp(finiteNum(obj.urgentRamAvailableGib, def.urgentRamAvailableGib), 0.5, 32),
+        warnRamAvailableGib: clamp(finiteNum(obj.warnRamAvailableGib, def.warnRamAvailableGib), 0.5, 512),
+        urgentRamAvailableGib: clamp(finiteNum(obj.urgentRamAvailableGib, def.urgentRamAvailableGib), 0.5, 512),
         strayGpuMinMib: Math.round(clamp(finiteNum(obj.strayGpuMinMib, def.strayGpuMinMib), 1, 4096)),
         terminalCommand: str(obj.terminalCommand, 96) || def.terminalCommand,
         showBtop: obj.showBtop !== undefined ? obj.showBtop === true : def.showBtop,
@@ -434,6 +455,13 @@ export function normalizeSnapshot(raw) {
         if (p)
             processes.push(p);
     }
+    const historyRaw = Array.isArray(obj.history) ? obj.history : [];
+    const history = [];
+    for (let i = 0; i < historyRaw.length && history.length < 120; i += 1) {
+        const h = normalizeHistorySample(historyRaw[i]);
+        if (h)
+            history.push(h);
+    }
     const pollTier = obj.pollTier === "fast" || obj.pollTier === "active" ? obj.pollTier : "idle";
     return {
         ok: obj.ok === true,
@@ -444,6 +472,7 @@ export function normalizeSnapshot(raw) {
         system: normalizeSystem(obj.system),
         endpoints,
         processes,
+        history,
         warning: str(obj.warning, 240),
         error: str(obj.error, 240),
     };
@@ -582,6 +611,8 @@ export function sortModelsForDisplay(models) {
         const sr = statusRank(a.status) - statusRank(b.status);
         if (sr !== 0)
             return sr;
+        if (a.isFavorite !== b.isFavorite)
+            return a.isFavorite ? -1 : 1;
         const srcR = sourceRank(a.source) - sourceRank(b.source);
         if (srcR !== 0)
             return srcR;
@@ -618,12 +649,8 @@ export function evaluatePressure(snapshot) {
     const gpuPercent = snapshot.gpu.vendor !== "none" && !snapshot.gpu.suspended ? gpuPool.usedPercent : 0;
     const totalRamGib = snapshot.system.memTotalBytes / GIB;
     const ramAvailableGib = snapshot.system.memAvailableBytes / GIB;
-    const effectiveRamWarnGib = totalRamGib > 0
-        ? Math.min(cfg.warnRamAvailableGib, totalRamGib * 0.25)
-        : cfg.warnRamAvailableGib;
-    const effectiveRamUrgentGib = totalRamGib > 0
-        ? Math.min(cfg.urgentRamAvailableGib, totalRamGib * 0.1)
-        : cfg.urgentRamAvailableGib;
+    const effectiveRamWarnGib = totalRamGib > 0 ? Math.min(cfg.warnRamAvailableGib, totalRamGib) : cfg.warnRamAvailableGib;
+    const effectiveRamUrgentGib = totalRamGib > 0 ? Math.min(cfg.urgentRamAvailableGib, totalRamGib) : cfg.urgentRamAvailableGib;
     const gpuUrgent = snapshot.gpu.poolTotalBytes > 0 && gpuPercent >= cfg.urgentGpuPercent;
     const gpuWarn = !gpuUrgent && snapshot.gpu.poolTotalBytes > 0 && gpuPercent >= cfg.warnGpuPercent;
     const ramUrgent = totalRamGib > 0 && ramAvailableGib <= effectiveRamUrgentGib;
@@ -755,6 +782,15 @@ export function formatTokPerSec(val) {
         return "--";
     return `${val >= 100 ? Math.round(val) : val.toFixed(1)} t/s`;
 }
+export function formatModelMemoryLabel(model) {
+    if (!model)
+        return "";
+    if (model.observedMemBytes > 0)
+        return formatBytes(model.observedMemBytes);
+    if (model.estimatedMemBytes > 0)
+        return `~${formatBytes(model.estimatedMemBytes)}`;
+    return "";
+}
 export function shortenModelName(id, maxLen = 28) {
     const clean = sanitizePlainText(id, 180);
     if (clean === "")
@@ -855,6 +891,35 @@ export function buildTooltipText(snapshot, opts = {}) {
     if (snapshot.error !== "")
         lines.push(`Error: ${snapshot.error}`);
     return sanitizePlainText(lines.join(" | "), 300);
+}
+function buildSyntheticHistory(nowMs, gpuBase, ramBase, tpsBase) {
+    const samples = [];
+    // Earlier cluster (4.5m -> 2.8m ago), then an intentional 70s gap, then live cluster (1.5m -> now)
+    const earlierCount = 12;
+    for (let i = 0; i < earlierCount; i += 1) {
+        const tsMs = nowMs - (270 - i * 8) * 1000;
+        const wave = Math.sin(i * 0.7) * 2.2;
+        samples.push({
+            tsMs,
+            gpuUsedPercent: clamp(Math.round((gpuBase - 6 + wave) * 10) / 10, 2, 99),
+            ramUsedPercent: clamp(Math.round((ramBase - 4 + wave * 0.6) * 10) / 10, 5, 99),
+            genTokPerSec: tpsBase > 0 ? (i >= 4 && i <= 9 ? Math.round((tpsBase * 0.9 + wave) * 10) / 10 : 0) : null,
+            gpuBusyPercent: tpsBase > 0 ? (i >= 4 && i <= 9 ? 82 : 6) : 3,
+        });
+    }
+    const recentCount = 18;
+    for (let i = 0; i < recentCount; i += 1) {
+        const tsMs = nowMs - (90 - i * 5) * 1000;
+        const wave = Math.cos(i * 0.55) * 1.8;
+        samples.push({
+            tsMs,
+            gpuUsedPercent: clamp(Math.round((gpuBase + wave * 0.8) * 10) / 10, 2, 99),
+            ramUsedPercent: clamp(Math.round((ramBase + wave * 0.5) * 10) / 10, 5, 99),
+            genTokPerSec: tpsBase > 0 ? (i >= 6 ? Math.round((tpsBase + wave) * 10) / 10 : 0) : null,
+            gpuBusyPercent: tpsBase > 0 ? (i >= 6 ? 90 : 8) : 4,
+        });
+    }
+    return samples;
 }
 /**
  * Pure synthetic snapshots for offscreen visual tests and marketplace preview.png.
@@ -1191,6 +1256,9 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                         ctxSize: 262144,
                         params: 235000000000,
                         sizeBytes: Math.round(134.8 * GIB),
+                        estimatedMemBytes: Math.round(145.0 * GIB),
+                        observedMemBytes: Math.round(135.9 * GIB),
+                        isFavorite: true,
                         inputModalities: ["text"],
                         outputModalities: ["text"],
                         sidecars: [],
@@ -1212,6 +1280,9 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                         ctxSize: 131072,
                         params: 32000000000,
                         sizeBytes: Math.round(26.4 * GIB),
+                        estimatedMemBytes: Math.round(28.5 * GIB),
+                        observedMemBytes: Math.round(29.8 * GIB),
+                        isFavorite: true,
                         inputModalities: ["text", "image"],
                         outputModalities: ["text"],
                         sidecars: ["mmproj"],
@@ -1233,6 +1304,9 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                         ctxSize: 8192,
                         params: 560000000,
                         sizeBytes: Math.round(1.1 * GIB),
+                        estimatedMemBytes: Math.round(1.3 * GIB),
+                        observedMemBytes: 0,
+                        isFavorite: false,
                         inputModalities: ["text"],
                         outputModalities: ["embedding"],
                         sidecars: [],
@@ -1299,6 +1373,7 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                 command: "whisper-server --model ggml-large-v3-turbo.bin --port 8178",
             },
         ],
+        history: buildSyntheticHistory(nowMs, 78.5, 81.6, isGenerating ? 26.4 : 0),
         warning: "",
         error: "",
     });

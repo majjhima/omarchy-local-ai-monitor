@@ -5,6 +5,7 @@ import { defaultPluginConfig } from "../src/config.mjs";
 import { type HttpRequester, httpRequest } from "../src/providers/http.mjs";
 import {
   computeMetricsFromPrometheus,
+  estimateModelMemoryBytes,
   llamaCppProvider,
   parseLlamaMetricsText,
   parseLlamaModelsResponse,
@@ -56,6 +57,14 @@ describe("llama.cpp parsers (router & standalone)", () => {
     expect(parsed.models[0]?.sidecars).toEqual(["mmproj"]);
     expect(parsed.models[1]?.status).toBe("loaded");
     expect(parsed.models[1]?.ctxSize).toBe(262144);
+    expect(
+      estimateModelMemoryBytes({
+        id: "org/gemma-3-27b-it-GGUF:Q4_0",
+        sizeBytes: 0,
+        params: 0,
+        ctxSize: 32768,
+      }),
+    ).toBeGreaterThan(14 * 1024 * 1024 * 1024);
   });
 
   it("parses standalone /v1/models without status.value", () => {
@@ -147,24 +156,43 @@ describe("llama.cpp provider probing, sleep safety, and swap ordering", () => {
     expect(calls).toEqual(["GET http://127.0.0.1:9931/v1/models"]);
   });
 
-  it("unloads currently loaded model before loading a new model when unloadBeforeLoad is true", async () => {
+  it("unloads currently loaded model, waits until unloaded, then loads target model cleanly", async () => {
     const ep = defaultPluginConfig().endpoints[0];
     expect(ep).toBeDefined();
     if (!ep) return;
 
     const sequence: Array<{ method: string; url: string; body?: string }> = [];
+    let unloadCalled = false;
+    let pollAfterUnload = 0;
+
     const mockReq: HttpRequester = async (opts) => {
       sequence.push({
         method: opts.method,
         url: opts.url,
         ...(opts.body !== undefined ? { body: opts.body } : {}),
       });
+      if (opts.url.endsWith("/models/unload")) {
+        unloadCalled = true;
+        return { status: 200, body: JSON.stringify({ success: true }) };
+      }
       if (opts.url.endsWith("/v1/models")) {
+        if (!unloadCalled) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              data: [
+                { id: "model-old", status: { value: "loaded" } },
+                { id: "model-new", status: { value: "unloaded" } },
+              ],
+            }),
+          };
+        }
+        pollAfterUnload += 1;
         return {
           status: 200,
           body: JSON.stringify({
             data: [
-              { id: "model-old", status: { value: "loaded" } },
+              { id: "model-old", status: { value: pollAfterUnload >= 2 ? "unloaded" : "loaded" } },
               { id: "model-new", status: { value: "unloaded" } },
             ],
           }),
@@ -183,10 +211,12 @@ describe("llama.cpp provider probing, sleep safety, and swap ordering", () => {
     expect(sequence.map((s) => `${s.method} ${new URL(s.url).pathname}`)).toEqual([
       "GET /v1/models",
       "POST /models/unload",
+      "GET /v1/models",
+      "GET /v1/models",
       "POST /models/load",
     ]);
     expect(sequence[1]?.body).toBe(JSON.stringify({ model: "model-old" }));
-    expect(sequence[2]?.body).toBe(JSON.stringify({ model: "model-new" }));
+    expect(sequence[4]?.body).toBe(JSON.stringify({ model: "model-new" }));
   });
 });
 

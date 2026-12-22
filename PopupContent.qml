@@ -31,18 +31,26 @@ FocusScope {
   signal openConfigRequested()
   signal loadModelRequested(string modelId)
   signal unloadModelRequested(string modelId)
-  signal freeMemoryRequested()
+  signal toggleFavoriteRequested(string modelId)
   signal serviceOpRequested(string op)
   signal openLogsRequested()
   signal openToolRequested(string toolName)
   signal closeRequested()
 
   readonly property color popupText: Commons.Color.popups.text
-  readonly property color popupMuted: Commons.Color.muted
+  // High-legibility secondary text derived from popupText so captions stay easy to read on all themes
+  readonly property color popupSecondary: Commons.Util.alpha(panel.popupText, 0.78)
   readonly property color accentColor: Commons.Color.accent
   readonly property color warningColor: Commons.Color.warning
   readonly property color urgentColor: Commons.Color.urgent
-  readonly property color otherMemColor: Commons.Util.alpha(panel.popupText, 0.34)
+  readonly property color otherMemColor: Commons.Util.alpha(panel.popupText, 0.36)
+
+  readonly property color gpuAiColor: panel.pressure && panel.pressure.gpuUrgent
+    ? panel.urgentColor
+    : (panel.pressure && panel.pressure.gpuWarn ? panel.warningColor : panel.accentColor)
+  readonly property color ramAiColor: panel.pressure && panel.pressure.ramUrgent
+    ? panel.urgentColor
+    : (panel.pressure && panel.pressure.ramWarn ? panel.warningColor : panel.accentColor)
 
   readonly property var sortedModels: panel.activeEndpoint
     ? Model.sortModelsForDisplay(panel.activeEndpoint.models)
@@ -52,6 +60,9 @@ FocusScope {
     : []
   readonly property var endpointList: panel.snapshot && panel.snapshot.endpoints
     ? panel.snapshot.endpoints
+    : []
+  readonly property var historyList: panel.snapshot && panel.snapshot.history
+    ? panel.snapshot.history
     : []
   readonly property string lifecycle: panel.activeEndpoint ? panel.activeEndpoint.lifecycle : "stopped"
 
@@ -74,7 +85,7 @@ FocusScope {
     if (lc === "error") return panel.urgentColor
     if (lc === "sleeping") return panel.warningColor
     if (lc === "ready") return panel.popupText
-    return panel.popupMuted
+    return panel.popupSecondary
   }
 
   function formatUpdatedTime(tsMs) {
@@ -112,6 +123,14 @@ FocusScope {
     }
   }
 
+  function favoriteSelectedModel() {
+    if (panel.sortedModels.length === 0) return
+    const idx = Math.max(0, Math.min(panel.sortedModels.length - 1, panel.selectedModelIndex))
+    const m = panel.sortedModels[idx]
+    if (!m) return
+    panel.toggleFavoriteRequested(m.id)
+  }
+
   Keys.onPressed: function(event) {
     const rk = Commons.Util.readingKey(event, false)
     if (event.key === Qt.Key_Escape) {
@@ -147,6 +166,11 @@ FocusScope {
     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
       if (panel.activeTab === "models") {
         panel.activateSelectedModel()
+        event.accepted = true
+      }
+    } else if (event.text === "f") {
+      if (panel.activeTab === "models") {
+        panel.favoriteSelectedModel()
         event.accepted = true
       }
     } else if (event.text === "u") {
@@ -228,7 +252,7 @@ FocusScope {
             anchors.centerIn: parent
             text: "\u{F0450}"
             font.pixelSize: Commons.Style.font.body
-            color: panel.refreshing ? panel.accentColor : panel.popupText
+            color: panel.popupText
           }
 
           MouseArea {
@@ -292,7 +316,7 @@ FocusScope {
             font.pixelSize: Commons.Style.font.caption
             font.bold: epChip.isSelected
             color: !epChip.modelData.reachable
-              ? panel.popupMuted
+              ? panel.popupSecondary
               : (epChip.isSelected ? panel.accentColor : panel.popupText)
           }
 
@@ -397,7 +421,7 @@ FocusScope {
     Flickable {
       id: bodyFlick
       width: parent.width
-      height: Math.min(bodyStack.implicitHeight, Commons.Style.space(520))
+      height: Math.min(bodyStack.implicitHeight, Commons.Style.space(640))
       contentWidth: width
       contentHeight: bodyStack.implicitHeight
       clip: true
@@ -459,7 +483,7 @@ FocusScope {
                     id: modeChipText
                     anchors.centerIn: parent
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: panel.activeEndpoint && panel.activeEndpoint.mode === "standalone"
                       ? panel.strings.t("engine.modeStandalone")
                       : panel.strings.t("engine.modeRouter")
@@ -467,14 +491,14 @@ FocusScope {
                 }
               }
 
-              // Active model title + badges
+              // Active model title
               PlainText {
                 width: parent.width
                 font.pixelSize: Commons.Style.font.body
                 font.bold: panel.primaryModel !== null
                 color: panel.primaryModel
                   ? panel.popupText
-                  : (panel.activeEndpoint && !panel.activeEndpoint.reachable ? panel.urgentColor : panel.popupMuted)
+                  : (panel.activeEndpoint && !panel.activeEndpoint.reachable ? panel.urgentColor : panel.popupSecondary)
                 text: {
                   if (!panel.activeEndpoint) return panel.strings.t("engine.noEndpoint")
                   if (!panel.activeEndpoint.reachable) return panel.strings.t("engine.unreachable")
@@ -521,7 +545,7 @@ FocusScope {
                       id: modText
                       anchors.centerIn: parent
                       font.pixelSize: Commons.Style.font.caption
-                      color: panel.popupMuted
+                      color: panel.popupSecondary
                       text: modBadge.modelData
                     }
                   }
@@ -541,7 +565,7 @@ FocusScope {
                   PlainText {
                     text: panel.strings.t("engine.genSpeed")
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                   }
                   PlainText {
                     text: panel.activeEndpoint
@@ -560,7 +584,7 @@ FocusScope {
                   PlainText {
                     text: panel.strings.t("engine.promptSpeed")
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                   }
                   PlainText {
                     text: panel.activeEndpoint
@@ -581,7 +605,7 @@ FocusScope {
                   && panel.activeEndpoint.metrics.maxGenTokPerSec !== null
                 width: parent.width
                 font.pixelSize: Commons.Style.font.caption
-                color: panel.popupMuted
+                color: panel.popupSecondary
                 text: panel.activeEndpoint
                   ? panel.strings.t("engine.speedRange")
                       .arg(Model.formatTokPerSec(panel.activeEndpoint.metrics.minGenTokPerSec))
@@ -603,7 +627,7 @@ FocusScope {
                     anchors.left: parent.left
                     text: panel.strings.t("engine.context")
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                   }
                   PlainText {
                     anchors.right: parent.right
@@ -646,9 +670,11 @@ FocusScope {
                 }
               }
 
-              // Quick engine action buttons
+              // Quick engine action row (Unload when loaded; Start Service when local service stopped)
               Row {
                 visible: panel.activeEndpoint !== null
+                  && ((panel.activeEndpoint.reachable && panel.primaryModel !== null)
+                    || (!panel.activeEndpoint.reachable && panel.activeEndpoint.isLocal && panel.activeEndpoint.systemdUnit !== ""))
                 width: parent.width
                 spacing: Commons.Style.space(6)
 
@@ -684,33 +710,33 @@ FocusScope {
 
                 Rectangle {
                   visible: panel.activeEndpoint
-                    && (panel.primaryModel !== null || (panel.activeEndpoint.isLocal && panel.activeEndpoint.systemdUnit !== ""))
+                    && !panel.activeEndpoint.reachable
+                    && panel.activeEndpoint.isLocal
+                    && panel.activeEndpoint.systemdUnit !== ""
                   height: Commons.Style.space(26)
-                  width: freeBtnLabel.implicitWidth + Commons.Style.space(16)
+                  width: startSvcLabel.implicitWidth + Commons.Style.space(16)
                   radius: Math.max(Commons.Style.space(4), Commons.Style.cornerRadius)
-                  color: freeMouse.containsMouse
-                    ? Commons.Util.alpha(panel.urgentColor, 0.24)
-                    : Commons.Style.selectedFill
+                  color: startSvcMouse.containsMouse ? Commons.Style.selectedAccentFill : Commons.Style.selectedFill
                   border.width: 1
-                  border.color: Commons.Util.alpha(panel.urgentColor, 0.6)
+                  border.color: panel.accentColor
                   opacity: panel.busyAction ? 0.5 : 1
 
                   PlainText {
-                    id: freeBtnLabel
+                    id: startSvcLabel
                     anchors.centerIn: parent
-                    text: panel.strings.t("action.freeMemory")
+                    text: panel.strings.t("action.startService")
                     font.pixelSize: Commons.Style.font.caption
                     font.bold: true
-                    color: panel.urgentColor
+                    color: panel.accentColor
                   }
 
                   MouseArea {
-                    id: freeMouse
+                    id: startSvcMouse
                     anchors.fill: parent
                     hoverEnabled: true
                     enabled: !panel.busyAction
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: panel.freeMemoryRequested()
+                    onClicked: panel.serviceOpRequested("start")
                   }
                 }
               }
@@ -771,7 +797,7 @@ FocusScope {
                 visible: !panel.gpuBreakdown || !panel.gpuBreakdown.hasGpu
                 width: parent.width
                 font.pixelSize: Commons.Style.font.bodySmall
-                color: panel.popupMuted
+                color: panel.popupSecondary
                 text: panel.snapshot.gpu.suspended
                   ? panel.strings.t("gpu.suspended")
                   : panel.strings.t("gpu.noGpu")
@@ -785,7 +811,7 @@ FocusScope {
                 PlainText {
                   width: parent.width
                   font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
+                  color: panel.popupSecondary
                   text: panel.snapshot.gpu.name
                 }
 
@@ -804,9 +830,7 @@ FocusScope {
                     width: panel.gpuBreakdown
                       ? Math.max(0, Math.min(parent.width, parent.width * (panel.gpuBreakdown.pool.aiPercent / 100)))
                       : 0
-                    color: panel.pressure && panel.pressure.gpuUrgent
-                      ? panel.urgentColor
-                      : (panel.pressure && panel.pressure.gpuWarn ? panel.warningColor : panel.accentColor)
+                    color: panel.gpuAiColor
 
                     Behavior on width {
                       NumberAnimation {
@@ -835,7 +859,7 @@ FocusScope {
                   }
                 }
 
-                // 3-tier legend row
+                // 3-tier GPU legend row (dot color matches bar dynamically!)
                 Item {
                   width: parent.width
                   height: Commons.Style.space(16)
@@ -850,7 +874,7 @@ FocusScope {
                       Rectangle {
                         width: Commons.Style.space(7); height: Commons.Style.space(7); radius: Commons.Style.space(3.5)
                         anchors.verticalCenter: parent.verticalCenter
-                        color: panel.accentColor
+                        color: panel.gpuAiColor
                       }
                       PlainText {
                         font.pixelSize: Commons.Style.font.caption
@@ -867,7 +891,7 @@ FocusScope {
                       }
                       PlainText {
                         font.pixelSize: Commons.Style.font.caption
-                        color: panel.popupMuted
+                        color: panel.popupSecondary
                         text: panel.strings.t("mem.legendOther").arg(Model.formatBytes(panel.gpuBreakdown.pool.otherBytes))
                       }
                     }
@@ -877,7 +901,7 @@ FocusScope {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: panel.strings.t("mem.legendFree").arg(Model.formatBytes(panel.gpuBreakdown.pool.freeBytes))
                   }
                 }
@@ -891,7 +915,7 @@ FocusScope {
                   PlainText {
                     anchors.left: parent.left
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: panel.strings.t("gpu.vram") + " "
                       + Model.formatBytes(panel.snapshot.gpu.vramUsedBytes)
                       + " / " + Model.formatBytes(panel.snapshot.gpu.vramTotalBytes)
@@ -900,7 +924,7 @@ FocusScope {
                   PlainText {
                     anchors.right: parent.right
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: panel.strings.t("gpu.gtt") + " "
                       + Model.formatBytes(panel.snapshot.gpu.gttUsedBytes)
                       + " / " + Model.formatBytes(panel.snapshot.gpu.gttTotalBytes)
@@ -918,7 +942,7 @@ FocusScope {
                   PlainText {
                     anchors.left: parent.left
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: panel.strings.t("gpu.telemetry")
                       .arg(panel.snapshot.gpu.busyPercent !== null ? Commons.I18n.formatNumber(panel.snapshot.gpu.busyPercent, 0) : "--")
                       .arg(panel.snapshot.gpu.tempC !== null ? Commons.I18n.formatNumber(panel.snapshot.gpu.tempC, 0) : "--")
@@ -929,7 +953,7 @@ FocusScope {
                     visible: panel.snapshot.gpu.clockMhz !== null
                     anchors.right: parent.right
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: panel.snapshot.gpu.clockMhz !== null
                       ? panel.strings.t("gpu.clock").arg(Commons.I18n.formatNumber(panel.snapshot.gpu.clockMhz, 0))
                       : ""
@@ -939,7 +963,7 @@ FocusScope {
             }
           }
 
-          // 3. System Memory & CPU card (3-tier bar, RssAnon-accurate)
+          // 3. System Memory & CPU card (3-tier bar with matching color legend)
           Rectangle {
             width: parent.width
             radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
@@ -996,9 +1020,7 @@ FocusScope {
                   width: panel.ramBreakdown
                     ? Math.max(0, Math.min(parent.width, parent.width * (panel.ramBreakdown.ram.aiPercent / 100)))
                     : 0
-                  color: panel.pressure && panel.pressure.ramUrgent
-                    ? panel.urgentColor
-                    : (panel.pressure && panel.pressure.ramWarn ? panel.warningColor : panel.accentColor)
+                  color: panel.ramAiColor
 
                   Behavior on width {
                     NumberAnimation {
@@ -1027,7 +1049,58 @@ FocusScope {
                 }
               }
 
-              // AI RAM accounting line (GTT + RssAnon or RssAnon only) + Free RAM
+              // 3-tier System RAM color legend
+              Item {
+                width: parent.width
+                height: Commons.Style.space(16)
+
+                Row {
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Commons.Style.space(10)
+
+                  Row {
+                    spacing: Commons.Style.space(4)
+                    Rectangle {
+                      width: Commons.Style.space(7); height: Commons.Style.space(7); radius: Commons.Style.space(3.5)
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: panel.ramAiColor
+                    }
+                    PlainText {
+                      font.pixelSize: Commons.Style.font.caption
+                      text: panel.ramBreakdown
+                        ? panel.strings.t("mem.legendAi").arg(Model.formatBytes(panel.ramBreakdown.ram.aiBytes))
+                        : ""
+                    }
+                  }
+
+                  Row {
+                    spacing: Commons.Style.space(4)
+                    Rectangle {
+                      width: Commons.Style.space(7); height: Commons.Style.space(7); radius: Commons.Style.space(3.5)
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: panel.otherMemColor
+                    }
+                    PlainText {
+                      font.pixelSize: Commons.Style.font.caption
+                      color: panel.popupSecondary
+                      text: panel.ramBreakdown
+                        ? panel.strings.t("mem.legendOther").arg(Model.formatBytes(panel.ramBreakdown.ram.otherBytes))
+                        : ""
+                    }
+                  }
+                }
+
+                PlainText {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupSecondary
+                  text: panel.strings.t("mem.legendFree").arg(Model.formatBytes(panel.snapshot.system.memAvailableBytes))
+                }
+              }
+
+              // AI GTT/RssAnon breakdown + CPU & Swap
               Item {
                 width: parent.width
                 height: Commons.Style.space(16)
@@ -1035,7 +1108,7 @@ FocusScope {
                 PlainText {
                   anchors.left: parent.left
                   font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
+                  color: panel.popupSecondary
                   text: panel.ramBreakdown && panel.ramBreakdown.unifiedContribution
                     ? panel.strings.t("ram.aiSplit")
                         .arg(Model.formatBytes(panel.ramBreakdown.aiGttBytes))
@@ -1047,36 +1120,215 @@ FocusScope {
                 PlainText {
                   anchors.right: parent.right
                   font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
-                  text: panel.strings.t("ram.available")
-                    .arg(Model.formatBytes(panel.snapshot.system.memAvailableBytes))
-                }
-              }
-
-              // CPU % and optional Swap line
-              Item {
-                width: parent.width
-                height: Commons.Style.space(16)
-
-                PlainText {
-                  anchors.left: parent.left
-                  font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
+                  color: panel.popupSecondary
                   text: panel.strings.t("ram.cpu").arg(
                     panel.snapshot.system.cpuPercent !== null
                       ? Commons.I18n.formatNumber(Math.round(panel.snapshot.system.cpuPercent), 0)
                       : "--"
                   )
                 }
+              }
+
+              PlainText {
+                visible: panel.snapshot.config.showSwap && panel.snapshot.system.swapTotalBytes > 0
+                width: parent.width
+                font.pixelSize: Commons.Style.font.caption
+                color: panel.popupSecondary
+                text: panel.strings.t("ram.swap")
+                  .arg(Model.formatBytes(panel.snapshot.system.swapUsedBytes))
+                  .arg(Model.formatBytes(panel.snapshot.system.swapTotalBytes))
+              }
+            }
+          }
+
+          // 4. Rolling Activity History card (with gaps where data was not collected)
+          Rectangle {
+            visible: panel.historyList.length > 0
+            width: parent.width
+            radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
+            color: Commons.Style.normalFill
+            border.width: 1
+            border.color: Commons.Style.normalBorderColor
+            implicitHeight: historyCol.implicitHeight + Commons.Style.space(14)
+
+            Column {
+              id: historyCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Commons.Style.space(8)
+              spacing: Commons.Style.space(6)
+
+              Item {
+                width: parent.width
+                height: Commons.Style.space(18)
 
                 PlainText {
-                  visible: panel.snapshot.config.showSwap && panel.snapshot.system.swapTotalBytes > 0
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: panel.strings.t("history.title")
+                  font.pixelSize: Commons.Style.font.bodySmall
+                  font.bold: true
+                }
+
+                PlainText {
                   anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: panel.strings.t("history.window")
                   font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
-                  text: panel.strings.t("ram.swap")
-                    .arg(Model.formatBytes(panel.snapshot.system.swapUsedBytes))
-                    .arg(Model.formatBytes(panel.snapshot.system.swapTotalBytes))
+                  color: panel.popupSecondary
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Commons.Style.space(6)
+
+                // Sparkline 1: GPU Memory %
+                Rectangle {
+                  width: (parent.width - Commons.Style.space(12)) / 3
+                  radius: Commons.Style.space(4)
+                  color: Commons.Style.selectedFill
+                  implicitHeight: gpuSparkCol.implicitHeight + Commons.Style.space(10)
+
+                  Column {
+                    id: gpuSparkCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Commons.Style.space(5)
+                    spacing: Commons.Style.space(3)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+                      PlainText {
+                        anchors.left: parent.left
+                        text: panel.strings.t("history.gpuMem")
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                      }
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: panel.gpuAiColor
+                        text: panel.gpuBreakdown && panel.gpuBreakdown.hasGpu
+                          ? Commons.I18n.formatNumber(Math.round(panel.gpuBreakdown.pool.usedPercent), 0) + "%"
+                          : "--"
+                      }
+                    }
+
+                    SparklineGraph {
+                      width: parent.width
+                      height: Commons.Style.space(28)
+                      samples: panel.historyList
+                      valueKey: "gpuUsedPercent"
+                      minValue: 0
+                      maxValue: 100
+                      gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
+                      lineColor: panel.gpuAiColor
+                      fillColor: Commons.Util.alpha(panel.gpuAiColor, 0.2)
+                    }
+                  }
+                }
+
+                // Sparkline 2: System RAM %
+                Rectangle {
+                  width: (parent.width - Commons.Style.space(12)) / 3
+                  radius: Commons.Style.space(4)
+                  color: Commons.Style.selectedFill
+                  implicitHeight: ramSparkCol.implicitHeight + Commons.Style.space(10)
+
+                  Column {
+                    id: ramSparkCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Commons.Style.space(5)
+                    spacing: Commons.Style.space(3)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+                      PlainText {
+                        anchors.left: parent.left
+                        text: panel.strings.t("history.ramMem")
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                      }
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: panel.ramAiColor
+                        text: panel.ramBreakdown && panel.ramBreakdown.ram.totalBytes > 0
+                          ? Commons.I18n.formatNumber(Math.round(panel.ramBreakdown.ram.usedPercent), 0) + "%"
+                          : "--"
+                      }
+                    }
+
+                    SparklineGraph {
+                      width: parent.width
+                      height: Commons.Style.space(28)
+                      samples: panel.historyList
+                      valueKey: "ramUsedPercent"
+                      minValue: 0
+                      maxValue: 100
+                      gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
+                      lineColor: panel.ramAiColor
+                      fillColor: Commons.Util.alpha(panel.ramAiColor, 0.2)
+                    }
+                  }
+                }
+
+                // Sparkline 3: Generation tok/s
+                Rectangle {
+                  width: (parent.width - Commons.Style.space(12)) / 3
+                  radius: Commons.Style.space(4)
+                  color: Commons.Style.selectedFill
+                  implicitHeight: speedSparkCol.implicitHeight + Commons.Style.space(10)
+
+                  Column {
+                    id: speedSparkCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Commons.Style.space(5)
+                    spacing: Commons.Style.space(3)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+                      PlainText {
+                        anchors.left: parent.left
+                        text: panel.strings.t("history.genSpeed")
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                      }
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: panel.accentColor
+                        text: panel.activeEndpoint && panel.activeEndpoint.metrics.genTokPerSec !== null
+                          ? Commons.I18n.formatNumber(panel.activeEndpoint.metrics.genTokPerSec, 0)
+                          : "--"
+                      }
+                    }
+
+                    SparklineGraph {
+                      width: parent.width
+                      height: Commons.Style.space(28)
+                      samples: panel.historyList
+                      valueKey: "genTokPerSec"
+                      minValue: 0
+                      autoScaleMax: true
+                      gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
+                      lineColor: panel.accentColor
+                      fillColor: Commons.Util.alpha(panel.accentColor, 0.2)
+                    }
+                  }
                 }
               }
             }
@@ -1093,7 +1345,7 @@ FocusScope {
           PlainText {
             width: parent.width
             font.pixelSize: Commons.Style.font.caption
-            color: panel.popupMuted
+            color: panel.popupSecondary
             text: panel.strings.t("models.hint")
           }
 
@@ -1110,7 +1362,7 @@ FocusScope {
               id: emptyModelsText
               anchors.centerIn: parent
               font.pixelSize: Commons.Style.font.bodySmall
-              color: panel.popupMuted
+              color: panel.popupSecondary
               text: panel.strings.t("models.empty")
             }
           }
@@ -1125,13 +1377,14 @@ FocusScope {
               readonly property bool isLoading: modelRow.modelData.status === "loading"
               readonly property bool isSleeping: modelRow.modelData.status === "sleeping"
               readonly property bool isFocused: panel.selectedModelIndex === modelRow.index
+              readonly property bool isFav: modelRow.modelData.isFavorite === true
 
               width: modelsCol.width
               radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
               color: modelRow.isLoaded
                 ? Commons.Style.selectedAccentFill
                 : (modelMouse.containsMouse ? Commons.Style.hoverFill : Commons.Style.normalFill)
-              border.width: modelRow.isFocused || modelRow.isLoaded ? 1 : 1
+              border.width: 1
               border.color: modelRow.isFocused
                 ? panel.accentColor
                 : (modelRow.isLoaded ? Commons.Util.alpha(panel.accentColor, 0.7) : Commons.Style.normalBorderColor)
@@ -1156,14 +1409,45 @@ FocusScope {
                   width: parent.width
                   height: Commons.Style.space(22)
 
-                  PlainText {
+                  // Favorite toggle star
+                  Rectangle {
+                    id: favBtn
                     anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Commons.Style.space(20)
+                    height: Commons.Style.space(20)
+                    radius: Commons.Style.space(4)
+                    color: favMouse.containsMouse ? Commons.Style.hoverFill : "transparent"
+
+                    PlainText {
+                      anchors.centerIn: parent
+                      text: modelRow.isFav ? "★" : "☆"
+                      font.pixelSize: Commons.Style.font.body
+                      color: modelRow.isFav ? panel.warningColor : panel.popupSecondary
+                    }
+
+                    MouseArea {
+                      id: favMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      enabled: !panel.busyAction
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        panel.modelIndexSelected(modelRow.index)
+                        panel.toggleFavoriteRequested(modelRow.modelData.id)
+                      }
+                    }
+                  }
+
+                  PlainText {
+                    anchors.left: favBtn.right
+                    anchors.leftMargin: Commons.Style.space(4)
                     anchors.right: modelActionBtn.left
                     anchors.rightMargin: Commons.Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
                     text: modelRow.modelData.displayName
                     font.pixelSize: Commons.Style.font.bodySmall
-                    font.bold: modelRow.isLoaded || modelRow.isFocused
+                    font.bold: modelRow.isLoaded || modelRow.isFocused || modelRow.isFav
                     color: modelRow.isLoaded ? panel.accentColor : panel.popupText
                   }
 
@@ -1214,19 +1498,22 @@ FocusScope {
                   }
                 }
 
-                // Metadata line: ctx, modalities, source, and cached tok/s
+                // Metadata line: expected/remembered memory, ctx, modalities, source, and cached tok/s
                 Item {
                   width: parent.width
                   height: Commons.Style.space(16)
 
                   PlainText {
                     anchors.left: parent.left
+                    anchors.leftMargin: Commons.Style.space(24)
                     anchors.right: speedCacheText.left
                     anchors.rightMargin: Commons.Style.space(6)
                     font.pixelSize: Commons.Style.font.caption
-                    color: panel.popupMuted
+                    color: panel.popupSecondary
                     text: {
                       const bits = []
+                      const memLabel = Model.formatModelMemoryLabel(modelRow.modelData)
+                      if (memLabel !== "") bits.push(memLabel)
                       if (modelRow.modelData.ctxSize > 0) {
                         bits.push(panel.strings.t("engine.ctxLabel").arg(Model.formatContext(modelRow.modelData.ctxSize)))
                       }
@@ -1250,7 +1537,7 @@ FocusScope {
                     anchors.right: parent.right
                     font.pixelSize: Commons.Style.font.caption
                     font.bold: modelRow.modelData.cachedSpeed !== null
-                    color: modelRow.isLoaded ? panel.accentColor : panel.popupMuted
+                    color: modelRow.isLoaded ? panel.accentColor : panel.popupSecondary
                     text: {
                       const cs = modelRow.modelData.cachedSpeed
                       if (!cs) return ""
@@ -1289,7 +1576,7 @@ FocusScope {
               id: emptyProcsText
               anchors.centerIn: parent
               font.pixelSize: Commons.Style.font.bodySmall
-              color: panel.popupMuted
+              color: panel.popupSecondary
               text: panel.strings.t("procs.empty")
             }
           }
@@ -1343,7 +1630,7 @@ FocusScope {
                         id: workerLabel
                         anchors.centerIn: parent
                         font.pixelSize: Commons.Style.font.caption
-                        color: panel.popupMuted
+                        color: panel.popupSecondary
                         text: panel.strings.tn("procs.workers", procCard.modelData.childCount)
                           .arg(Commons.I18n.formatNumber(procCard.modelData.childCount, 0))
                       }
@@ -1383,7 +1670,7 @@ FocusScope {
                   visible: procCard.modelData.gttBytes > 0
                   width: parent.width
                   font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
+                  color: panel.popupSecondary
                   text: panel.strings.t("procs.vramGtt")
                     .arg(Model.formatBytes(procCard.modelData.vramBytes))
                     .arg(Model.formatBytes(procCard.modelData.gttBytes))
@@ -1392,7 +1679,7 @@ FocusScope {
                 PlainText {
                   width: parent.width
                   font.pixelSize: Commons.Style.font.caption
-                  color: panel.popupMuted
+                  color: panel.popupSecondary
                   text: procCard.modelData.command
                 }
               }
@@ -1427,7 +1714,7 @@ FocusScope {
                 visible: panel.activeEndpoint && panel.activeEndpoint.isLocal && panel.activeEndpoint.systemdUnit !== ""
                 width: parent.width
                 font.pixelSize: Commons.Style.font.caption
-                color: panel.popupMuted
+                color: panel.popupSecondary
                 text: panel.activeEndpoint
                   ? panel.strings.t("procs.unitLabel")
                       .arg(panel.activeEndpoint.systemdUnit)
@@ -1519,7 +1806,7 @@ FocusScope {
         : (panel.snapshot.error !== "" ? panel.snapshot.error : panel.snapshot.warning)
     }
 
-    // ── Footer ──
+    // ── Footer (steady Updated timestamp without flashing on routine polls) ──
     Item {
       width: parent.width
       height: Commons.Style.space(16)
@@ -1527,18 +1814,16 @@ FocusScope {
       PlainText {
         anchors.left: parent.left
         font.pixelSize: Commons.Style.font.caption
-        color: panel.popupMuted
-        text: panel.refreshing
-          ? panel.strings.t("footer.loading")
-          : (panel.snapshot.fetchedAtMs > 0
-              ? panel.strings.t("footer.updated").arg(panel.formatUpdatedTime(panel.snapshot.fetchedAtMs))
-              : "")
+        color: panel.popupSecondary
+        text: panel.snapshot.fetchedAtMs > 0
+          ? panel.strings.t("footer.updated").arg(panel.formatUpdatedTime(panel.snapshot.fetchedAtMs))
+          : (panel.refreshing ? panel.strings.t("footer.loading") : "")
       }
 
       PlainText {
         anchors.right: parent.right
         font.pixelSize: Commons.Style.font.caption
-        color: panel.popupMuted
+        color: panel.popupSecondary
         text: panel.strings.t("footer.pollEvery").arg(Commons.I18n.formatNumber(panel.pollIntervalSec, 0))
       }
     }

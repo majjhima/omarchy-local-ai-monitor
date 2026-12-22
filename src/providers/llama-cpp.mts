@@ -1,3 +1,6 @@
+import { readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import type { EndpointConfig } from "../config.mjs";
 import { redactSecretValues } from "../hardware/redact.mjs";
 import {
@@ -5,6 +8,7 @@ import {
   type EndpointSnapshot,
   emptyMetrics,
   type LifecycleState,
+  type MemoryObservation,
   type ModelEntry,
   type ModelSource,
   type ModelStatus,
@@ -14,6 +18,7 @@ import {
   type ThroughputMetrics,
 } from "../model.mjs";
 import {
+  favoriteModelKey,
   type MetricCounterBaseline,
   metricBaselineKey,
   speedCacheKey,
@@ -39,25 +44,57 @@ export interface ParsedLlamaPrometheus {
   kvPreemptions: number;
 }
 
+const QUANT_BPW: Array<{ re: RegExp; bpw: number }> = [
+  { re: /\bIQ1_S\b/i, bpw: 1.6 },
+  { re: /\bIQ1_M\b/i, bpw: 1.8 },
+  { re: /\bIQ2_XXS\b/i, bpw: 2.15 },
+  { re: /\bIQ2_XS\b/i, bpw: 2.4 },
+  { re: /\bIQ2_S\b/i, bpw: 2.6 },
+  { re: /\bIQ2_M\b/i, bpw: 2.8 },
+  { re: /\bQ2_K/i, bpw: 2.85 },
+  { re: /\bIQ3_XXS\b/i, bpw: 3.15 },
+  { re: /\bIQ3_XS\b/i, bpw: 3.4 },
+  { re: /\bIQ3_S\b/i, bpw: 3.6 },
+  { re: /\bIQ3_M\b/i, bpw: 3.8 },
+  { re: /\bQ3_K/i, bpw: 3.6 },
+  { re: /\bIQ4_XS\b/i, bpw: 4.35 },
+  { re: /\bIQ4_NL\b/i, bpw: 4.6 },
+  { re: /\bQ4_0\b/i, bpw: 4.6 },
+  { re: /\bQ4_K/i, bpw: 4.9 },
+  { re: /\bQ5_0\b/i, bpw: 5.55 },
+  { re: /\bQ5_K/i, bpw: 5.75 },
+  { re: /\bQ6_K/i, bpw: 6.65 },
+  { re: /\bQ8_0\b/i, bpw: 8.55 },
+  { re: /\b(?:BF16|F16)\b/i, bpw: 16.0 },
+  { re: /\bF32\b/i, bpw: 32.0 },
+];
+
 function asObj(v: unknown): Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v)
     ? (v as Record<string, unknown>)
     : {};
 }
 
-function extractCtxFromArgs(args: unknown): number {
-  if (!Array.isArray(args)) return 0;
+function extractArgValue(args: unknown, flags: readonly string[]): string {
+  if (!Array.isArray(args)) return "";
   for (let i = 0; i < args.length; i += 1) {
     const token = String(args[i] ?? "");
-    if ((token === "--ctx-size" || token === "-c") && i + 1 < args.length) {
-      const n = Number(args[i + 1]);
-      if (Number.isFinite(n) && n > 0) return Math.round(n);
-    } else if (token.startsWith("--ctx-size=")) {
-      const n = Number(token.slice("--ctx-size=".length));
-      if (Number.isFinite(n) && n > 0) return Math.round(n);
+    for (const flag of flags) {
+      if (token === flag && i + 1 < args.length) {
+        return String(args[i + 1] ?? "").trim();
+      }
+      if (token.startsWith(`${flag}=`)) {
+        return token.slice(flag.length + 1).trim();
+      }
     }
   }
-  return 0;
+  return "";
+}
+
+function extractCtxFromArgs(args: unknown): number {
+  const raw = extractArgValue(args, ["--ctx-size", "-c"]);
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
 }
 
 function extractCtxFromPreset(preset: unknown): number {
@@ -66,6 +103,156 @@ function extractCtxFromPreset(preset: unknown): number {
   if (!m?.[1]) return 0;
   const n = Number(m[1]);
   return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function statGgufPathSize(filePath: string): number {
+  if (!filePath?.endsWith(".gguf")) return 0;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return 0;
+    // Detect multi-shard GGUF files like model-00001-of-00004.gguf
+    const base = basename(filePath);
+    const shardMatch = /^(.*?)-\d{5}-of-\d{5}\.gguf$/i.exec(base);
+    if (shardMatch?.[1]) {
+      const prefix = `${shardMatch[1]}-`;
+      const dir = dirname(filePath);
+      let total = 0;
+      for (const name of readdirSync(dir)) {
+        if (name.startsWith(prefix) && name.endsWith(".gguf")) {
+          try {
+            const sst = statSync(join(dir, name));
+            if (sst.isFile()) total += sst.size;
+          } catch {
+            // ignore missing shard
+          }
+        }
+      }
+      if (total > 0) return total;
+    }
+    return st.size;
+  } catch {
+    return 0;
+  }
+}
+
+function statHfCacheRepoSize(hfRepo: string): number {
+  const trimmed = hfRepo.trim();
+  if (!trimmed) return 0;
+  const [repoPart, quantPart] = trimmed.split(":");
+  if (!repoPart?.includes("/")) return 0;
+  const safeRepo = repoPart.replace(/[^A-Za-z0-9._/-]/g, "");
+  const parts = safeRepo.split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return 0;
+
+  const hfHome = process.env.HF_HOME?.trim() || join(homedir(), ".cache", "huggingface");
+  const snapRoot = join(hfHome, "hub", `models--${parts[0]}--${parts[1]}`, "snapshots");
+  let snapDirs: string[];
+  try {
+    snapDirs = readdirSync(snapRoot);
+  } catch {
+    return 0;
+  }
+
+  const quantLower = (quantPart ?? "").toLowerCase();
+  for (const snap of snapDirs) {
+    const snapDir = join(snapRoot, snap);
+    let entries: string[];
+    try {
+      entries = readdirSync(snapDir);
+    } catch {
+      continue;
+    }
+    const ggufs: Array<{ name: string; full: string }> = [];
+    for (const entry of entries) {
+      const full = join(snapDir, entry);
+      if (entry.toLowerCase().endsWith(".gguf")) {
+        ggufs.push({ name: entry, full });
+      } else {
+        // Handle quant subdirectories (e.g. IQ2_XXS/*.gguf)
+        try {
+          if (statSync(full).isDirectory()) {
+            for (const sub of readdirSync(full)) {
+              if (sub.toLowerCase().endsWith(".gguf")) {
+                ggufs.push({ name: `${entry}/${sub}`, full: join(full, sub) });
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (ggufs.length === 0) continue;
+    const matched = ggufs.filter((g) => {
+      const lower = g.name.toLowerCase();
+      if (lower.includes("mmproj")) return true;
+      if (!quantLower) return true;
+      return lower.includes(quantLower);
+    });
+    const list = matched.length > 0 ? matched : ggufs;
+    let total = 0;
+    for (const item of list) {
+      try {
+        const st = statSync(item.full);
+        if (st.isFile()) total += st.size;
+      } catch {
+        // ignore
+      }
+    }
+    if (total > 0) return total;
+  }
+  return 0;
+}
+
+export function estimateModelMemoryBytes(opts: {
+  id: string;
+  sizeBytes: number;
+  params: number;
+  ctxSize: number;
+  args?: unknown;
+  isLocal?: boolean;
+}): number {
+  const overheadFactor = opts.ctxSize >= 131072 ? 1.12 : 1.08;
+  if (opts.sizeBytes > 0) {
+    return Math.round(opts.sizeBytes * overheadFactor);
+  }
+
+  if (opts.isLocal) {
+    const modelPath = extractArgValue(opts.args, ["--model", "-m"]);
+    if (modelPath) {
+      const fileSize = statGgufPathSize(modelPath);
+      if (fileSize > 0) return Math.round(fileSize * overheadFactor);
+    }
+    const hfRepo = extractArgValue(opts.args, ["--hf-repo", "-hf"]);
+    if (hfRepo) {
+      const repoSize = statHfCacheRepoSize(hfRepo);
+      if (repoSize > 0) return Math.round(repoSize * overheadFactor);
+    }
+  }
+
+  // Fallback: estimate from parameter count & quantization tag in model ID / hf-repo
+  const hfRepo = extractArgValue(opts.args, ["--hf-repo", "-hf"]);
+  const text = `${opts.id} ${hfRepo}`;
+  let params = opts.params;
+  if (params <= 0) {
+    const paramMatch = /(?:^|[^0-9])(\d+(?:\.\d+)?)\s*b(?:[^a-z]|$)/i.exec(text);
+    if (paramMatch?.[1]) {
+      const b = Number(paramMatch[1]);
+      if (Number.isFinite(b) && b >= 0.1 && b <= 2000) {
+        params = b * 1_000_000_000;
+      }
+    }
+  }
+  if (params <= 0) return 0;
+
+  let bpw = 4.9; // default ~Q4_K_M
+  for (const q of QUANT_BPW) {
+    if (q.re.test(text)) {
+      bpw = q.bpw;
+      break;
+    }
+  }
+  return Math.round(params * (bpw / 8) * overheadFactor);
 }
 
 function mapStatusValue(raw: unknown): ModelStatus {
@@ -106,13 +293,35 @@ function lookupCachedSpeed(
   return null;
 }
 
+function lookupObservedMemory(
+  memoryCache: Record<string, MemoryObservation>,
+  endpointId: string,
+  modelId: string,
+  ctxSize: number,
+): number {
+  const exact = memoryCache[speedCacheKey(endpointId, modelId, ctxSize)];
+  if (exact && exact.residentBytes > 0) return exact.residentBytes;
+  if (ctxSize > 0) {
+    const fallback = memoryCache[speedCacheKey(endpointId, modelId, 0)];
+    if (fallback && fallback.residentBytes > 0) return fallback.residentBytes;
+  }
+  return 0;
+}
+
 export function parseLlamaModelsResponse(
   rawJson: unknown,
   endpointId: string,
   speedCache: Record<string, SpeedStats>,
+  opts: {
+    memoryCache?: Record<string, MemoryObservation>;
+    favoriteModels?: readonly string[];
+    isLocal?: boolean;
+  } = {},
 ): { mode: EndpointMode; models: ModelEntry[]; activeModelId: string } {
   const root = asObj(rawJson);
   const data = Array.isArray(root.data) ? root.data : Array.isArray(rawJson) ? rawJson : [];
+  const memoryCache = opts.memoryCache ?? {};
+  const favSet = new Set(opts.favoriteModels ?? []);
 
   let isRouter = false;
   for (const item of data) {
@@ -148,8 +357,21 @@ export function parseLlamaModelsResponse(
       presetCtx ||
       (Number.isFinite(fallbackCtx) && fallbackCtx > 0 ? Math.round(fallbackCtx) : 0);
 
-    const params = Number(meta.n_params ?? 0);
-    const sizeBytes = Number(meta.size ?? 0);
+    const paramsNum = Number(meta.n_params ?? 0);
+    const params = Number.isFinite(paramsNum) && paramsNum > 0 ? Math.round(paramsNum) : 0;
+    const sizeNum = Number(meta.size ?? 0);
+    const sizeBytes = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.round(sizeNum) : 0;
+    const observedMemBytes = lookupObservedMemory(memoryCache, endpointId, id, ctxSize);
+    const estimatedMemBytes = estimateModelMemoryBytes({
+      id,
+      sizeBytes,
+      params,
+      ctxSize,
+      args: statusObj.args,
+      isLocal: opts.isLocal === true,
+    });
+    const isFavorite = favSet.has(favoriteModelKey(endpointId, id));
+
     const inputModalities = Array.isArray(arch.input_modalities)
       ? arch.input_modalities.map((v) => String(v))
       : ["text"];
@@ -175,8 +397,11 @@ export function parseLlamaModelsResponse(
       displayName: shortenModelName(id, 42),
       status,
       ctxSize,
-      params: Number.isFinite(params) && params > 0 ? Math.round(params) : 0,
-      sizeBytes: Number.isFinite(sizeBytes) && sizeBytes > 0 ? Math.round(sizeBytes) : 0,
+      params,
+      sizeBytes,
+      estimatedMemBytes,
+      observedMemBytes,
+      isFavorite,
       inputModalities,
       outputModalities,
       sidecars,
@@ -194,7 +419,6 @@ export function parseLlamaMetricsText(text: string): ParsedLlamaPrometheus {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]?.trim();
     if (!line || line.startsWith("#")) continue;
-    // Ignore labeled metrics (like {reason="..."}) when reading scalar counters
     const match = /^(llamacpp:[a-z0-9_]+)\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)/.exec(line);
     if (!match?.[1] || !match[2]) continue;
     const n = Number(match[2]);
@@ -337,6 +561,68 @@ function buildAuthHeaders(endpoint: EndpointConfig): Record<string, string> {
   return { Authorization: `Bearer ${endpoint.apiKey}` };
 }
 
+function extractHttpErrorDetail(body: string, status: number, prefix: string): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string } | string };
+    const msg =
+      typeof parsed?.error === "string"
+        ? parsed.error
+        : typeof parsed?.error?.message === "string"
+          ? parsed.error.message
+          : "";
+    if (msg.trim()) return `${prefix} (HTTP ${status}): ${msg.trim()}`;
+  } catch {
+    // ignore non-JSON body
+  }
+  return `${prefix} (HTTP ${status})`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Waits until llama.cpp router actually finishes exiting unloaded child process(es)
+ * and marks them as `"unloaded"` in `/v1/models`, freeing `--models-max` slots cleanly.
+ */
+async function waitUntilModelsUnloaded(
+  endpoint: EndpointConfig,
+  modelIds: readonly string[],
+  ctx: ActionContext,
+  maxWaitMs = 10000,
+): Promise<boolean> {
+  if (modelIds.length === 0) return true;
+  const targets = new Set(modelIds);
+  const headers = buildAuthHeaders(endpoint);
+  const deadline = Date.now() + maxWaitMs;
+
+  while (Date.now() < deadline) {
+    try {
+      const res = await ctx.request({
+        method: "GET",
+        url: `${endpoint.baseUrl}/v1/models`,
+        headers,
+        timeoutMs: 2500,
+        maxBytes: 512 * 1024,
+        secrets: ctx.secrets,
+      });
+      if (res.status >= 200 && res.status < 300) {
+        const parsed = parseLlamaModelsResponse(JSON.parse(res.body), endpoint.id, {});
+        const stillActive = parsed.models.some(
+          (m) =>
+            targets.has(m.id) &&
+            (m.status === "loaded" || m.status === "loading" || m.status === "sleeping"),
+        );
+        if (!stillActive) return true;
+      }
+    } catch {
+      // keep polling until deadline
+    }
+    await sleep(150);
+  }
+  return false;
+}
+
 function deriveLifecycle(
   models: readonly ModelEntry[],
   slots: readonly SlotEntry[],
@@ -424,6 +710,11 @@ export const llamaCppProvider: InferenceProvider = {
       parsedModelsJson,
       endpoint.id,
       ctx.state.speedCache,
+      {
+        memoryCache: ctx.state.memoryCache,
+        favoriteModels: ctx.state.favoriteModels,
+        isLocal: endpoint.isLocal,
+      },
     );
 
     const activeModel = models.find((m) => m.id === activeModelId) ?? null;
@@ -431,7 +722,6 @@ export const llamaCppProvider: InferenceProvider = {
     let metrics: ThroughputMetrics = emptyMetrics();
 
     // Sleep-safe probing: only query /metrics & /slots when a model is actively loaded.
-    // Never probe sleeping models on idle poll tier.
     if (activeModel && activeModel.status === "loaded") {
       const modelQuery = mode === "router" ? `?model=${encodeURIComponent(activeModel.id)}` : "";
 
@@ -537,8 +827,10 @@ export const llamaCppProvider: InferenceProvider = {
     const headers = buildAuthHeaders(endpoint);
     const timeoutMs = endpoint.isLocal ? 15000 : 20000;
 
-    // Single-model swap safety: unload other loaded/sleeping models before loading target
+    // Single-model swap safety: unload other loaded/sleeping models and WAIT until
+    // llama.cpp confirms the old child has exited so --models-max 1 never returns HTTP 500.
     if (endpoint.unloadBeforeLoad) {
+      const unloadedIds: string[] = [];
       try {
         const currentRes = await ctx.request({
           method: "GET",
@@ -556,7 +848,7 @@ export const llamaCppProvider: InferenceProvider = {
                 m.id !== trimmed &&
                 (m.status === "loaded" || m.status === "sleeping" || m.status === "loading")
               ) {
-                await ctx.request({
+                const uRes = await ctx.request({
                   method: "POST",
                   url: `${endpoint.baseUrl}/models/unload`,
                   headers,
@@ -565,6 +857,9 @@ export const llamaCppProvider: InferenceProvider = {
                   maxBytes: 64 * 1024,
                   secrets: ctx.secrets,
                 });
+                if (uRes.status >= 200 && uRes.status < 300) {
+                  unloadedIds.push(m.id);
+                }
               }
             }
           }
@@ -572,26 +867,38 @@ export const llamaCppProvider: InferenceProvider = {
       } catch {
         // Best-effort pre-unload; proceed with load
       }
+      if (unloadedIds.length > 0) {
+        await waitUntilModelsUnloaded(endpoint, unloadedIds, ctx, 10000);
+      }
     }
 
-    try {
-      const res = await ctx.request({
-        method: "POST",
-        url: `${endpoint.baseUrl}/models/load`,
-        headers,
-        body: JSON.stringify({ model: trimmed }),
-        timeoutMs,
-        maxBytes: 64 * 1024,
-        secrets: ctx.secrets,
-      });
-      if (res.status >= 200 && res.status < 300) {
-        return { ok: true, message: `Loading ${shortenModelName(trimmed, 36)}` };
+    // Retry briefly if router is still finishing child teardown ("model limit reached")
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const res = await ctx.request({
+          method: "POST",
+          url: `${endpoint.baseUrl}/models/load`,
+          headers,
+          body: JSON.stringify({ model: trimmed }),
+          timeoutMs,
+          maxBytes: 64 * 1024,
+          secrets: ctx.secrets,
+        });
+        if (res.status >= 200 && res.status < 300) {
+          return { ok: true, message: `Loading ${shortenModelName(trimmed, 36)}` };
+        }
+        const detail = extractHttpErrorDetail(res.body, res.status, "Load failed");
+        if (res.status === 500 && /model limit reached/i.test(res.body) && attempt < 3) {
+          await sleep(300);
+          continue;
+        }
+        return { ok: false, message: redactSecretValues(detail, ctx.secrets) };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Load request failed";
+        return { ok: false, message: redactSecretValues(msg, ctx.secrets) };
       }
-      return { ok: false, message: `Load failed (HTTP ${res.status})` };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Load request failed";
-      return { ok: false, message: redactSecretValues(msg, ctx.secrets) };
     }
+    return { ok: false, message: "Load failed: model slot remained busy" };
   },
 
   async unloadModel(
@@ -642,13 +949,23 @@ export const llamaCppProvider: InferenceProvider = {
           secrets: ctx.secrets,
         });
         if (res.status < 200 || res.status >= 300) {
-          return { ok: false, message: `Unload failed (HTTP ${res.status})` };
+          return {
+            ok: false,
+            message: redactSecretValues(
+              extractHttpErrorDetail(res.body, res.status, "Unload failed"),
+              ctx.secrets,
+            ),
+          };
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Unload request failed";
         return { ok: false, message: redactSecretValues(msg, ctx.secrets) };
       }
     }
-    return { ok: true, message: `Unloaded ${targets.length} model(s)` };
+
+    // Wait for router child process to actually exit so subsequent refresh never
+    // sees stale "loaded" status and triggers --models-autoload via /metrics or /slots.
+    await waitUntilModelsUnloaded(endpoint, targets, ctx, 10000);
+    return { ok: true, message: `Unloaded ${shortenModelName(targets[0] ?? "", 36)}` };
   },
 };

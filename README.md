@@ -12,8 +12,9 @@ An [Omarchy](https://omarchy.org/) shell bar-widget plugin (`io.github.majjhima.
 - **Native `llama.cpp` router & standalone support:**
   - Auto-detects router mode (`llama service run` / `llama-server --models-preset`, default `http://127.0.0.1:9931`) and standalone `llama-server`.
   - Shows live prompt and generation `tok/s` (plus recent `min / avg / max`) from `/metrics`, active slot context fullness from `/slots`, and preset `ctx-size` / modalities from `/v1/models`.
-  - Persists per-`(model, ctx)` speed history locally so unloaded models show expected `tok/s` before loading.
-  - 1-click **Load / Switch / Unload** with single-model swap safety (`unload_before_load`), right-click quick-unload, and systemd-aware **Free Memory** (API unload followed by `systemctl --user stop` when a unit is configured).
+  - Persists per-`(model, ctx)` speed history, favorite pins (`★`), and remembered resident memory sizes locally so unloaded models show expected `tok/s` and estimated/remembered RAM before loading.
+  - 1-click **Load / Switch / Unload** with single-model swap safety (`unload_before_load`, waiting for child exit before loading), plus systemd **Start / Stop / Restart** service controls on the Processes tab.
+- **Rolling Activity History:** 5-minute rolling sparklines for GPU memory %, System RAM %, and generation `tok/s` with explicit gaps wherever data was not collected.
 - **Process rollup & stray AI visibility:** Rolls up worker child processes (such as `llama serve-child`) under their parent server card, surfaces stray local AI/GPU compute processes, and redacts sensitive CLI flags/tokens automatically.
 - **Adaptive, sleep-safe polling:** Polls quickly (`2s`) only when the popup is open or a model is loading/generating; slows to `10s` when ready and `30s` when idle; never hits inference endpoints or wakes sleeping models (`--sleep-idle-seconds`); pauses automatically when fullscreen, bar hidden, or session locked.
 - **Keyboard-first popup & full Omarchy theming:** Supports horizontal and vertical bars, live Omarchy theme colors, motion settings, and localization via `Commons.Translations`.
@@ -99,18 +100,24 @@ Example configuration (mode `0600`):
 }
 ```
 
-Speed history and CPU/metrics counter baselines are stored separately in mode-`0600` `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (never stores credentials).
+Speed history, remembered model memory sizes, favorites, rolling history samples, and counter baselines are stored separately in mode-`0600` `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (never stores credentials).
+
+### Threshold Options
+
+- `warn_gpu_percent` / `urgent_gpu_percent`: GPU pool usage % thresholds for warning / urgent highlights.
+- `warn_ram_available_gib` / `urgent_ram_available_gib`: Available System RAM (GiB) thresholds at or below which warning / urgent alerts trigger.
+- `stray_gpu_min_mib`: Minimum GPU memory (MiB, default `64`) required before an unrecognized non-desktop process (outside known AI names like `llama`, `ollama`, `vllm`, `whisper`, etc.) is surfaced as a **Stray** GPU-compute process on the Processes tab.
 
 ## Shortcuts
 
 - **Bar widget:**
   - **Left-click:** Toggle detail popup
-  - **Right-click:** Immediately unload active model
   - **Middle-click:** Force refresh
 - **Popup keyboard shortcuts:**
   - `1` / `2` / `3`, `Tab`, `←` / `→`: Switch between **Overview**, **Models**, and **Processes**
   - `↑` / `↓` or `j` / `k`: Navigate models
   - `Enter` / `Space`: Load, switch to, or unload the selected model
+  - `f`: Toggle favorite (`★`) on the selected model
   - `u`: Unload active model
   - `r`: Refresh immediately
   - `l`: Open systemd unit logs (`journalctl`) in terminal

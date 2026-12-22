@@ -146,8 +146,8 @@ function parseConfigJson(raw) {
         pollIdleSec: Math.round(clampNum(polling.poll_idle_sec, defPub.pollIdleSec, 5, 300)),
         warnGpuPercent: Math.round(clampNum(thresholds.warn_gpu_percent, defPub.warnGpuPercent, 50, 99)),
         urgentGpuPercent: Math.round(clampNum(thresholds.urgent_gpu_percent, defPub.urgentGpuPercent, 60, 100)),
-        warnRamAvailableGib: clampNum(thresholds.warn_ram_available_gib, defPub.warnRamAvailableGib, 1, 64),
-        urgentRamAvailableGib: clampNum(thresholds.urgent_ram_available_gib, defPub.urgentRamAvailableGib, 0.5, 32),
+        warnRamAvailableGib: clampNum(thresholds.warn_ram_available_gib, defPub.warnRamAvailableGib, 0.5, 512),
+        urgentRamAvailableGib: clampNum(thresholds.urgent_ram_available_gib, defPub.urgentRamAvailableGib, 0.5, 512),
         strayGpuMinMib: Math.round(clampNum(thresholds.stray_gpu_min_mib, defPub.strayGpuMinMib, 1, 4096)),
         terminalCommand: typeof tools.terminal_command === "string" && tools.terminal_command.trim() !== ""
             ? sanitizePlainText(tools.terminal_command, 96)

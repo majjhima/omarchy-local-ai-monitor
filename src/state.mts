@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { SpeedStats } from "./model.mjs";
+import type { HistorySample, MemoryObservation, SpeedStats } from "./model.mjs";
 
 export interface CpuCounterSample {
   total: number;
@@ -31,12 +31,19 @@ export interface LocalStateFile {
   version: 1;
   cpuSample: CpuCounterSample | null;
   speedCache: Record<string, SpeedStats>;
+  memoryCache: Record<string, MemoryObservation>;
+  favoriteModels: string[];
+  history: HistorySample[];
   metricBaselines: Record<string, MetricCounterBaseline>;
 }
 
 const MAX_STATE_BYTES = 256 * 1024;
 const MAX_SPEED_ENTRIES = 200;
+const MAX_MEMORY_ENTRIES = 200;
 const MAX_BASELINE_ENTRIES = 64;
+const MAX_FAVORITE_ENTRIES = 100;
+const MAX_HISTORY_SAMPLES = 90;
+const MIN_HISTORY_INTERVAL_MS = 1500;
 
 export function getDefaultStatePath(): string {
   const xdg = process.env.XDG_STATE_HOME?.trim();
@@ -49,12 +56,19 @@ export function emptyState(): LocalStateFile {
     version: 1,
     cpuSample: null,
     speedCache: {},
+    memoryCache: {},
+    favoriteModels: [],
+    history: [],
     metricBaselines: {},
   };
 }
 
 export function speedCacheKey(endpointId: string, modelId: string, ctxSize: number): string {
   return `${endpointId}::${modelId}::${Math.max(0, Math.round(ctxSize))}`;
+}
+
+export function favoriteModelKey(endpointId: string, modelId: string): string {
+  return `${endpointId}::${modelId}`;
 }
 
 export function metricBaselineKey(endpointId: string, modelId: string): string {
@@ -87,6 +101,23 @@ export function loadLocalState(statePath = getDefaultStatePath()): LocalStateFil
         raw.speedCache && typeof raw.speedCache === "object" && !Array.isArray(raw.speedCache)
           ? raw.speedCache
           : {},
+      memoryCache:
+        raw.memoryCache && typeof raw.memoryCache === "object" && !Array.isArray(raw.memoryCache)
+          ? raw.memoryCache
+          : {},
+      favoriteModels: Array.isArray(raw.favoriteModels)
+        ? raw.favoriteModels
+            .filter((v): v is string => typeof v === "string" && v.trim() !== "")
+            .slice(0, MAX_FAVORITE_ENTRIES)
+        : [],
+      history: Array.isArray(raw.history)
+        ? raw.history
+            .filter(
+              (h): h is HistorySample =>
+                Boolean(h) && typeof h === "object" && typeof h.tsMs === "number" && h.tsMs > 0,
+            )
+            .slice(-MAX_HISTORY_SAMPLES)
+        : [],
       metricBaselines:
         raw.metricBaselines &&
         typeof raw.metricBaselines === "object" &&
@@ -98,6 +129,66 @@ export function loadLocalState(statePath = getDefaultStatePath()): LocalStateFil
     return emptyState();
   } finally {
     closeSync(fd);
+  }
+}
+
+export function toggleFavoriteModel(
+  state: LocalStateFile,
+  endpointId: string,
+  modelId: string,
+): boolean {
+  const key = favoriteModelKey(endpointId, modelId);
+  const idx = state.favoriteModels.indexOf(key);
+  if (idx >= 0) {
+    state.favoriteModels.splice(idx, 1);
+    return false;
+  }
+  state.favoriteModels.unshift(key);
+  if (state.favoriteModels.length > MAX_FAVORITE_ENTRIES) {
+    state.favoriteModels.length = MAX_FAVORITE_ENTRIES;
+  }
+  return true;
+}
+
+export function isFavoriteModel(
+  state: LocalStateFile,
+  endpointId: string,
+  modelId: string,
+): boolean {
+  return state.favoriteModels.includes(favoriteModelKey(endpointId, modelId));
+}
+
+export function updateMemoryCache(
+  state: LocalStateFile,
+  key: string,
+  gpuBytes: number,
+  anonBytes: number,
+  nowMs: number,
+): MemoryObservation | null {
+  const safeGpu = Math.max(0, Math.round(gpuBytes));
+  const safeAnon = Math.max(0, Math.round(anonBytes));
+  const residentBytes = safeGpu + safeAnon;
+  if (residentBytes <= 0) return state.memoryCache[key] ?? null;
+  const obs: MemoryObservation = {
+    residentBytes,
+    gpuBytes: safeGpu,
+    anonBytes: safeAnon,
+    updatedAtMs: nowMs,
+  };
+  state.memoryCache[key] = obs;
+  return obs;
+}
+
+export function appendHistorySample(state: LocalStateFile, sample: HistorySample): void {
+  const last = state.history[state.history.length - 1];
+  if (last && sample.tsMs - last.tsMs < MIN_HISTORY_INTERVAL_MS) {
+    // Replace very recent sample instead of duplicating rapid refreshes
+    state.history[state.history.length - 1] = sample;
+    return;
+  }
+  state.history.push(sample);
+  if (state.history.length > MAX_HISTORY_SAMPLES) {
+    state.history.splice(0, state.history.length - MAX_HISTORY_SAMPLES);
   }
 }
 
@@ -186,6 +277,9 @@ export function saveLocalState(state: LocalStateFile, statePath = getDefaultStat
     version: 1,
     cpuSample: state.cpuSample,
     speedCache: pruneMap(state.speedCache, MAX_SPEED_ENTRIES),
+    memoryCache: pruneMap(state.memoryCache, MAX_MEMORY_ENTRIES),
+    favoriteModels: state.favoriteModels.slice(0, MAX_FAVORITE_ENTRIES),
+    history: state.history.slice(-MAX_HISTORY_SAMPLES),
     metricBaselines: pruneMap(state.metricBaselines, MAX_BASELINE_ENTRIES),
   };
   const dir = dirname(statePath);

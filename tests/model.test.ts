@@ -14,6 +14,7 @@ import {
   formatBytes,
   formatCompactBytes,
   formatContext,
+  formatModelMemoryLabel,
   formatTokPerSec,
   normalizeSnapshot,
   sanitizePlainText,
@@ -95,6 +96,16 @@ describe("pressure, severity, and adaptive polling", () => {
     pressureSnap.system.memAvailableBytes = Math.round(2.0 * GIB);
     expect(evaluatePressure(pressureSnap).level).toBe("urgent");
     expect(evaluateSeverity(pressureSnap)).toBe("urgent");
+
+    // Regression: configured urgent_ram_available_gib above 10% of total RAM must be honored directly
+    const highThresholdSnap = buildPreviewSnapshot("generating");
+    highThresholdSnap.config.warnRamAvailableGib = 23;
+    highThresholdSnap.config.urgentRamAvailableGib = 23;
+    highThresholdSnap.system.memAvailableBytes = Math.round(22.0 * GIB);
+    const highP = evaluatePressure(highThresholdSnap);
+    expect(highP.ramUrgent).toBe(true);
+    expect(highP.level).toBe("urgent");
+    expect(evaluateSeverity(highThresholdSnap)).toBe("urgent");
   });
 
   it("selects fast polling when popup is open or generating, active when ready, idle when unloaded", () => {
@@ -151,15 +162,17 @@ describe("formatting, sorting, and UI safety", () => {
     expect(tip).not.toContain(">");
   });
 
-  it("sorts loaded models before preset and cached unloaded models", () => {
+  it("sorts loaded models first, then favorites, then preset and cached unloaded models", () => {
     const snap = buildPreviewSnapshot("generating");
     const ep = snap.endpoints[0];
     expect(ep).toBeDefined();
     const reversed = [...(ep?.models ?? [])].reverse();
     const sorted = sortModelsForDisplay(reversed);
     expect(sorted[0]?.status).toBe("loaded");
-    expect(sorted[1]?.source).toBe("preset");
-    expect(sorted[2]?.source).toBe("cache");
+    expect(sorted[1]?.isFavorite).toBe(true);
+    expect(sorted[2]?.isFavorite).toBe(false);
+    expect(formatModelMemoryLabel(sorted[0] ?? null)).toBe("136 GiB");
+    expect(formatModelMemoryLabel(sorted[2] ?? null)).toBe("~1.3 GiB");
   });
 
   it("formats bytes, context sizes, tok/s, and shortened model names", () => {

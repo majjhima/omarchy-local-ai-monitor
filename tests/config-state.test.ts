@@ -17,10 +17,14 @@ import {
   validateEndpointUrl,
 } from "../src/config.mjs";
 import {
+  appendHistorySample,
   emptyState,
+  isFavoriteModel,
   loadLocalState,
   saveLocalState,
   speedCacheKey,
+  toggleFavoriteModel,
+  updateMemoryCache,
   updateSpeedCache,
 } from "../src/state.mjs";
 
@@ -156,7 +160,29 @@ describe("state.json speed cache persistence", () => {
     saveLocalState(state, statePath);
     expect(statSync(statePath).mode & 0o777).toBe(0o600);
 
+    expect(toggleFavoriteModel(state, "local", "coder-moe:Q4_K_M")).toBe(true);
+    expect(isFavoriteModel(state, "local", "coder-moe:Q4_K_M")).toBe(true);
+    updateMemoryCache(state, key, 130_000_000_000, 1_500_000_000, 3000);
+    appendHistorySample(state, {
+      tsMs: 1000,
+      gpuUsedPercent: 72.5,
+      ramUsedPercent: 80.1,
+      genTokPerSec: 25.0,
+      gpuBusyPercent: 88,
+    });
+    appendHistorySample(state, {
+      tsMs: 90000,
+      gpuUsedPercent: 75.0,
+      ramUsedPercent: 81.0,
+      genTokPerSec: 27.2,
+      gpuBusyPercent: 91,
+    });
+    saveLocalState(state, statePath);
+
     const reloaded = loadLocalState(statePath);
     expect(reloaded.speedCache[key]?.avgGenTokPerSec).toBeCloseTo(25.0, 4);
+    expect(reloaded.memoryCache[key]?.residentBytes).toBe(131_500_000_000);
+    expect(reloaded.favoriteModels).toContain("local::coder-moe:Q4_K_M");
+    expect(reloaded.history).toHaveLength(2);
   });
 });

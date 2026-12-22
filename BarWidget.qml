@@ -41,6 +41,7 @@ Ui.BarWidget {
   property int selectedModelIndex: 0
   property string actionNotice: ""
   property bool actionNoticeIsError: false
+  property var pendingActionArgs: null
 
   readonly property var snapshot: root.previewState !== ""
     ? Model.buildPreviewSnapshot(root.previewState)
@@ -125,27 +126,40 @@ Ui.BarWidget {
 
   function refresh() {
     if (root.previewState !== "") return
-    if (collectProc.running) return
+    if (root.busyAction || actionProc.running || collectProc.running) return
     root.refreshing = true
     collectProc.command = ["node", root.collectorPath, "--mode=" + root.effectivePollTier]
     collectProc.running = true
     collectTimeout.restart()
   }
 
-  function runAction(args, notifyOnDone) {
-    if (root.previewState !== "") return
-    if (actionProc.running) return
-    root.busyAction = true
-    actionProc.notifyOnDone = !!notifyOnDone
+  function startActionProcess(args) {
     actionProc.command = ["node", root.collectorPath].concat(args)
     actionProc.running = true
     actionTimeout.restart()
   }
 
+  // Strictly serialize actions against background polling so no in-flight
+  // /metrics?model= or /slots?model= probe can trigger --models-autoload during unload/switch.
+  function runAction(args) {
+    if (root.previewState !== "") return
+    if (root.busyAction || actionProc.running) return
+    root.busyAction = true
+    if (collectProc.running) {
+      collectTimeout.stop()
+      collectProc.running = false
+      root.refreshing = false
+      root.pendingActionArgs = args
+      actionDelayTimer.restart()
+      return
+    }
+    root.startActionProcess(args)
+  }
+
   function loadModel(modelId) {
     const ep = root.activeEndpoint
     if (!ep || !modelId) return
-    root.runAction(["--action=load", "--endpoint=" + ep.id, "--model=" + modelId], false)
+    root.runAction(["--action=load", "--endpoint=" + ep.id, "--model=" + modelId])
   }
 
   function unloadModel(modelId) {
@@ -153,25 +167,19 @@ Ui.BarWidget {
     if (!ep) return
     const args = ["--action=unload", "--endpoint=" + ep.id]
     if (modelId && modelId !== "") args.push("--model=" + modelId)
-    root.runAction(args, false)
+    root.runAction(args)
   }
 
-  function quickUnload() {
+  function toggleFavorite(modelId) {
     const ep = root.activeEndpoint
-    if (!ep || !ep.reachable || ep.activeModelId === "") return
-    root.runAction(["--action=unload", "--endpoint=" + ep.id, "--model=" + ep.activeModelId], true)
-  }
-
-  function freeMemory() {
-    const ep = root.activeEndpoint
-    if (!ep) return
-    root.runAction(["--action=free-memory", "--endpoint=" + ep.id], false)
+    if (!ep || !modelId) return
+    root.runAction(["--action=toggle-favorite", "--endpoint=" + ep.id, "--model=" + modelId])
   }
 
   function serviceOp(op) {
     const ep = root.activeEndpoint
     if (!ep || !ep.isLocal || ep.systemdUnit === "") return
-    root.runAction(["--action=service", "--endpoint=" + ep.id, "--op=" + op], false)
+    root.runAction(["--action=service", "--endpoint=" + ep.id, "--op=" + op])
   }
 
   function openConfigInEditor() {
@@ -209,6 +217,7 @@ Ui.BarWidget {
 
   function applyCollectorOutput(rawText) {
     collectTimeout.stop()
+    if (root.busyAction) return
     const text = String(rawText || "").trim()
     if (text === "" || text.length > root.maxOutputBytes) {
       root.liveSnapshot = Model.normalizeSnapshot({
@@ -230,7 +239,7 @@ Ui.BarWidget {
     }
   }
 
-  function applyActionOutput(rawText, notifyOnDone) {
+  function applyActionOutput(rawText) {
     actionTimeout.stop()
     const text = String(rawText || "").trim()
     let ok = false
@@ -243,14 +252,8 @@ Ui.BarWidget {
       ok = false
       message = text !== "" ? text : "Action failed"
     }
+    root.busyAction = false
     root.setNotice(message, !ok)
-    if (notifyOnDone && root.bar) {
-      const title = Model.sanitizePlainText(translations.t("title"), 48)
-      const body = Model.sanitizePlainText(message, 120)
-      root.bar.run(
-        "omarchy-notification-send " + Commons.Util.shellQuote(title) + " " + Commons.Util.shellQuote(body)
-      )
-    }
     root.refresh()
   }
 
@@ -342,15 +345,26 @@ Ui.BarWidget {
     }
   }
 
+  Timer {
+    id: actionDelayTimer
+    interval: 160
+    repeat: false
+    onTriggered: {
+      const args = root.pendingActionArgs
+      root.pendingActionArgs = null
+      if (args) root.startActionProcess(args)
+      else root.busyAction = false
+    }
+  }
+
   Process {
     id: actionProc
-    property bool notifyOnDone: false
     running: false
     command: ["node", root.collectorPath]
 
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyActionOutput(text, actionProc.notifyOnDone)
+      onStreamFinished: root.applyActionOutput(text)
     }
 
     stderr: StdioCollector {
@@ -370,13 +384,13 @@ Ui.BarWidget {
 
   Timer {
     id: actionTimeout
-    interval: 25000
+    interval: 30000
     repeat: false
     onTriggered: {
       if (actionProc.running) {
         actionProc.running = false
         root.busyAction = false
-        root.setNotice("Action timed out after 25s", true)
+        root.setNotice("Action timed out after 30s", true)
       }
     }
   }
@@ -395,7 +409,7 @@ Ui.BarWidget {
     id: pollTimer
     interval: Math.max(1000, root.pollIntervalSec * 1000)
     repeat: true
-    running: root.cfg.autoRefresh && root.barActive && root.previewState === ""
+    running: root.cfg.autoRefresh && root.barActive && root.previewState === "" && !root.busyAction
     onTriggered: root.refresh()
   }
 
@@ -423,9 +437,8 @@ Ui.BarWidget {
     tooltipText: root.opened ? "" : Model.sanitizePlainText(root.tooltipSummary, 280)
 
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) root.quickUnload()
-      else if (mouseButton === Qt.MiddleButton) root.refresh()
-      else root.toggle()
+      if (mouseButton === Qt.MiddleButton) root.refresh()
+      else if (mouseButton === Qt.LeftButton) root.toggle()
     }
   }
 
@@ -437,8 +450,8 @@ Ui.BarWidget {
     bar: root.bar
     owner: root
     open: root.opened
-    contentWidth: popup.fittedContentWidth(Commons.Style.space(410))
-    contentHeight: popup.fittedContentHeight(Math.min(contentCol.implicitHeight, Commons.Style.space(680)))
+    contentWidth: popup.fittedContentWidth(Commons.Style.space(416))
+    contentHeight: popup.fittedContentHeight(Math.min(contentCol.implicitHeight, Commons.Style.space(780)))
 
     PopupContent {
       id: contentCol
@@ -468,7 +481,7 @@ Ui.BarWidget {
       onOpenConfigRequested: root.openConfigInEditor()
       onLoadModelRequested: function(modelId) { root.loadModel(modelId) }
       onUnloadModelRequested: function(modelId) { root.unloadModel(modelId) }
-      onFreeMemoryRequested: root.freeMemory()
+      onToggleFavoriteRequested: function(modelId) { root.toggleFavorite(modelId) }
       onServiceOpRequested: function(op) { root.serviceOp(op) }
       onOpenLogsRequested: root.openLogs()
       onOpenToolRequested: function(toolName) { root.openTool(toolName) }

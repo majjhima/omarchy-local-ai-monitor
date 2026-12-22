@@ -203,14 +203,14 @@ function parseConfigJson(raw: unknown): { config: PluginConfig; warnings: string
     warnRamAvailableGib: clampNum(
       thresholds.warn_ram_available_gib,
       defPub.warnRamAvailableGib,
-      1,
-      64,
+      0.5,
+      512,
     ),
     urgentRamAvailableGib: clampNum(
       thresholds.urgent_ram_available_gib,
       defPub.urgentRamAvailableGib,
       0.5,
-      32,
+      512,
     ),
     strayGpuMinMib: Math.round(
       clampNum(thresholds.stray_gpu_min_mib, defPub.strayGpuMinMib, 1, 4096),
