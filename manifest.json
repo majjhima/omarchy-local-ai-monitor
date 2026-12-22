@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.majjhima.local-ai-monitor",
+  "name": "Local AI Monitor",
+  "version": "0.1.0",
+  "author": "majjhima",
+  "license": "MIT",
+  "repository": "https://github.com/majjhima/omarchy-local-ai-monitor",
+  "description": "Monitors local AI inference engines (llama.cpp router and standalone), AMD APU VRAM + GTT unified memory, NVIDIA discrete VRAM, and RssAnon AI RAM in the Omarchy status bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Local AI Monitor",
+    "description": "Local AI inference throughput, model switching, AMD VRAM+GTT and NVIDIA VRAM telemetry, and AI RAM monitoring.",
+    "category": "AI",
+    "aliases": ["local-ai", "ai-monitor", "llama", "llm-monitor", "gpu-ai"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "omarchy-local-ai-monitor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Omarchy shell bar widget for monitoring local AI inference engines alongside AMD APU (VRAM + GTT) and NVIDIA discrete GPU memory.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/emit-qml-model.mjs",
+    "clean": "rm -rf dist Model.js coverage",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "qmllint": "bash scripts/qmllint.sh",
+    "preview": "bash scripts/preview.sh",
+    "format": "biome format --write .",
+    "test": "vitest run",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "dev:install": "pnpm check && bash -c 'set -euo pipefail; PLUGIN_DIR=\"$HOME/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor\"; rm -rf \"$PLUGIN_DIR\"; mkdir -p \"$PLUGIN_DIR/i18n\"; cp manifest.json AiMonitorIcon.qml BarWidget.qml PopupContent.qml PlainText.qml Model.js README.md LICENSE \"$PLUGIN_DIR/\"; [ -f preview.png ] && cp preview.png \"$PLUGIN_DIR/\" || true; cp -r dist \"$PLUGIN_DIR/\"; cp i18n/*.json \"$PLUGIN_DIR/i18n/\"; omarchy plugin validate \"$PLUGIN_DIR\"; omarchy-shell shell rescanPlugins'",
+    "dev:uninstall": "bash -c 'set -euo pipefail; omarchy plugin disable io.github.majjhima.local-ai-monitor 2>/dev/null || true; rm -rf \"$HOME/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor\"; omarchy-shell shell rescanPlugins'"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "pnpm@12.29.0"
+}
