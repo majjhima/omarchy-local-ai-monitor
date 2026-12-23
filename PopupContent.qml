@@ -43,7 +43,14 @@ FocusScope {
   readonly property color accentColor: Commons.Color.accent
   readonly property color warningColor: Commons.Color.warning
   readonly property color urgentColor: Commons.Color.urgent
-  readonly property color otherMemColor: Commons.Util.alpha(panel.popupText, 0.36)
+  // Solid opaque mid-tone between popup background and text so the "Other" bar segment
+  // and legend dot render with identical color (zero alpha-compositing mismatch against the track).
+  readonly property color otherMemColor: Qt.rgba(
+    Commons.Color.popups.background.r * 0.52 + panel.popupText.r * 0.48,
+    Commons.Color.popups.background.g * 0.52 + panel.popupText.g * 0.48,
+    Commons.Color.popups.background.b * 0.52 + panel.popupText.b * 0.48,
+    1.0
+  )
 
   readonly property color gpuAiColor: panel.pressure && panel.pressure.gpuUrgent
     ? panel.urgentColor
@@ -1344,6 +1351,8 @@ FocusScope {
 
           PlainText {
             width: parent.width
+            wrapMode: Text.Wrap
+            elide: Text.ElideNone
             font.pixelSize: Commons.Style.font.caption
             color: panel.popupSecondary
             text: panel.strings.t("models.hint")
@@ -1678,6 +1687,8 @@ FocusScope {
 
                 PlainText {
                   width: parent.width
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                  elide: Text.ElideNone
                   font.pixelSize: Commons.Style.font.caption
                   color: panel.popupSecondary
                   text: procCard.modelData.command
