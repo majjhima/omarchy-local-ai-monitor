@@ -219,7 +219,7 @@ function normalizeModel(raw) {
     const id = str(obj.id, 180);
     if (id === "")
         return null;
-    const displayName = str(obj.displayName, 96) || shortenModelName(id, 42);
+    const displayName = str(obj.displayName, 140) || shortenModelName(id, 140);
     return {
         id,
         displayName,

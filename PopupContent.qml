@@ -59,6 +59,22 @@ FocusScope {
     ? panel.urgentColor
     : (panel.pressure && panel.pressure.ramWarn ? panel.warningColor : panel.accentColor)
 
+  readonly property real gpuWarnPct: panel.snapshot && panel.snapshot.config
+    ? Math.max(0, Math.min(100, panel.snapshot.config.warnGpuPercent))
+    : 85
+  readonly property real gpuUrgentPct: panel.snapshot && panel.snapshot.config
+    ? Math.max(0, Math.min(100, panel.snapshot.config.urgentGpuPercent))
+    : 95
+  readonly property real ramTotalGib: panel.snapshot && panel.snapshot.system && panel.snapshot.system.memTotalBytes > 0
+    ? panel.snapshot.system.memTotalBytes / (1024 * 1024 * 1024)
+    : 0
+  readonly property real ramWarnPct: panel.ramTotalGib > 0 && panel.snapshot && panel.snapshot.config
+    ? Math.max(0, Math.min(100, ((panel.ramTotalGib - panel.snapshot.config.warnRamAvailableGib) / panel.ramTotalGib) * 100))
+    : -1
+  readonly property real ramUrgentPct: panel.ramTotalGib > 0 && panel.snapshot && panel.snapshot.config
+    ? Math.max(0, Math.min(100, ((panel.ramTotalGib - panel.snapshot.config.urgentRamAvailableGib) / panel.ramTotalGib) * 100))
+    : -1
+
   readonly property var sortedModels: panel.activeEndpoint
     ? Model.sortModelsForDisplay(panel.activeEndpoint.models)
     : []
@@ -822,47 +838,77 @@ FocusScope {
                   text: panel.snapshot.gpu.name
                 }
 
-                // 3-tier GPU bar (AI / Other / Free)
-                Rectangle {
+                // 3-tier GPU bar (AI / Other / Free) with warn & urgent threshold markers
+                Item {
                   width: parent.width
-                  height: Commons.Style.space(12)
-                  radius: Commons.Style.space(6)
-                  color: Commons.Style.selectedFill
-                  clip: true
+                  height: Commons.Style.space(16)
 
                   Rectangle {
-                    id: gpuAiSeg
                     anchors.left: parent.left
-                    height: parent.height
-                    width: panel.gpuBreakdown
-                      ? Math.max(0, Math.min(parent.width, parent.width * (panel.gpuBreakdown.pool.aiPercent / 100)))
-                      : 0
-                    color: panel.gpuAiColor
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: Commons.Style.space(12)
+                    radius: Commons.Style.space(6)
+                    color: Commons.Style.selectedFill
+                    clip: true
 
-                    Behavior on width {
-                      NumberAnimation {
-                        duration: Commons.Style.duration(180)
-                        easing.type: Easing.Bezier
-                        easing.bezierCurve: Commons.Style.easeOut
+                    Rectangle {
+                      id: gpuAiSeg
+                      anchors.left: parent.left
+                      height: parent.height
+                      width: panel.gpuBreakdown
+                        ? Math.max(0, Math.min(parent.width, parent.width * (panel.gpuBreakdown.pool.aiPercent / 100)))
+                        : 0
+                      color: panel.gpuAiColor
+
+                      Behavior on width {
+                        NumberAnimation {
+                          duration: Commons.Style.duration(180)
+                          easing.type: Easing.Bezier
+                          easing.bezierCurve: Commons.Style.easeOut
+                        }
+                      }
+                    }
+
+                    Rectangle {
+                      anchors.left: gpuAiSeg.right
+                      height: parent.height
+                      width: panel.gpuBreakdown
+                        ? Math.max(0, Math.min(parent.width - gpuAiSeg.width, parent.width * (panel.gpuBreakdown.pool.otherPercent / 100)))
+                        : 0
+                      color: panel.otherMemColor
+
+                      Behavior on width {
+                        NumberAnimation {
+                          duration: Commons.Style.duration(180)
+                          easing.type: Easing.Bezier
+                          easing.bezierCurve: Commons.Style.easeOut
+                        }
                       }
                     }
                   }
 
                   Rectangle {
-                    anchors.left: gpuAiSeg.right
+                    visible: panel.gpuWarnPct > 0 && panel.gpuWarnPct < 100
+                      && Math.abs(panel.gpuWarnPct - panel.gpuUrgentPct) >= 0.8
+                    x: Math.max(1, Math.min(parent.width - 3, Math.round(parent.width * (panel.gpuWarnPct / 100)) - 1))
+                    y: 0
+                    width: 2
                     height: parent.height
-                    width: panel.gpuBreakdown
-                      ? Math.max(0, Math.min(parent.width - gpuAiSeg.width, parent.width * (panel.gpuBreakdown.pool.otherPercent / 100)))
-                      : 0
-                    color: panel.otherMemColor
+                    radius: 1
+                    color: panel.warningColor
+                    z: 2
+                  }
 
-                    Behavior on width {
-                      NumberAnimation {
-                        duration: Commons.Style.duration(180)
-                        easing.type: Easing.Bezier
-                        easing.bezierCurve: Commons.Style.easeOut
-                      }
-                    }
+                  Rectangle {
+                    visible: panel.gpuUrgentPct > 0 && panel.gpuUrgentPct < 100
+                    x: Math.max(1, Math.min(parent.width - 3, Math.round(parent.width * (panel.gpuUrgentPct / 100)) - 1))
+                    y: 0
+                    width: 2
+                    height: parent.height
+                    radius: 1
+                    color: panel.urgentColor
+                    z: 3
                   }
                 }
 
@@ -1012,47 +1058,77 @@ FocusScope {
                 }
               }
 
-              // 3-tier System RAM bar
-              Rectangle {
+              // 3-tier System RAM bar with warn & urgent threshold markers
+              Item {
                 width: parent.width
-                height: Commons.Style.space(12)
-                radius: Commons.Style.space(6)
-                color: Commons.Style.selectedFill
-                clip: true
+                height: Commons.Style.space(16)
 
                 Rectangle {
-                  id: ramAiSeg
                   anchors.left: parent.left
-                  height: parent.height
-                  width: panel.ramBreakdown
-                    ? Math.max(0, Math.min(parent.width, parent.width * (panel.ramBreakdown.ram.aiPercent / 100)))
-                    : 0
-                  color: panel.ramAiColor
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  height: Commons.Style.space(12)
+                  radius: Commons.Style.space(6)
+                  color: Commons.Style.selectedFill
+                  clip: true
 
-                  Behavior on width {
-                    NumberAnimation {
-                      duration: Commons.Style.duration(180)
-                      easing.type: Easing.Bezier
-                      easing.bezierCurve: Commons.Style.easeOut
+                  Rectangle {
+                    id: ramAiSeg
+                    anchors.left: parent.left
+                    height: parent.height
+                    width: panel.ramBreakdown
+                      ? Math.max(0, Math.min(parent.width, parent.width * (panel.ramBreakdown.ram.aiPercent / 100)))
+                      : 0
+                    color: panel.ramAiColor
+
+                    Behavior on width {
+                      NumberAnimation {
+                        duration: Commons.Style.duration(180)
+                        easing.type: Easing.Bezier
+                        easing.bezierCurve: Commons.Style.easeOut
+                      }
+                    }
+                  }
+
+                  Rectangle {
+                    anchors.left: ramAiSeg.right
+                    height: parent.height
+                    width: panel.ramBreakdown
+                      ? Math.max(0, Math.min(parent.width - ramAiSeg.width, parent.width * (panel.ramBreakdown.ram.otherPercent / 100)))
+                      : 0
+                    color: panel.otherMemColor
+
+                    Behavior on width {
+                      NumberAnimation {
+                        duration: Commons.Style.duration(180)
+                        easing.type: Easing.Bezier
+                        easing.bezierCurve: Commons.Style.easeOut
+                      }
                     }
                   }
                 }
 
                 Rectangle {
-                  anchors.left: ramAiSeg.right
+                  visible: panel.ramWarnPct > 0 && panel.ramWarnPct < 100
+                    && Math.abs(panel.ramWarnPct - panel.ramUrgentPct) >= 0.8
+                  x: Math.max(1, Math.min(parent.width - 3, Math.round(parent.width * (panel.ramWarnPct / 100)) - 1))
+                  y: 0
+                  width: 2
                   height: parent.height
-                  width: panel.ramBreakdown
-                    ? Math.max(0, Math.min(parent.width - ramAiSeg.width, parent.width * (panel.ramBreakdown.ram.otherPercent / 100)))
-                    : 0
-                  color: panel.otherMemColor
+                  radius: 1
+                  color: panel.warningColor
+                  z: 2
+                }
 
-                  Behavior on width {
-                    NumberAnimation {
-                      duration: Commons.Style.duration(180)
-                      easing.type: Easing.Bezier
-                      easing.bezierCurve: Commons.Style.easeOut
-                    }
-                  }
+                Rectangle {
+                  visible: panel.ramUrgentPct > 0 && panel.ramUrgentPct < 100
+                  x: Math.max(1, Math.min(parent.width - 3, Math.round(parent.width * (panel.ramUrgentPct / 100)) - 1))
+                  y: 0
+                  width: 2
+                  height: parent.height
+                  radius: 1
+                  color: panel.urgentColor
+                  z: 3
                 }
               }
 

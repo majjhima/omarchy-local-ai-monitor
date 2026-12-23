@@ -394,7 +394,7 @@ export function parseLlamaModelsResponse(
 
     models.push({
       id,
-      displayName: shortenModelName(id, 42),
+      displayName: shortenModelName(id, 140),
       status,
       ctxSize,
       params,
