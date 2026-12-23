@@ -36,19 +36,19 @@ ShellRoot {
   Commons.Translations { id: translations; directory: "file://$plugin/i18n" }
 
   FloatingWindow {
-    implicitWidth: 440
+    implicitWidth: 504
     implicitHeight: 1200
     color: Commons.Color.background
 
     Rectangle {
       id: frame
-      width: 440
+      width: 504
       height: card.y + card.height + 16
       color: Commons.Color.background
 
       Rectangle {
         id: barStrip
-        x: 12; y: 18; width: 416; height: Commons.Style.bar.sizeHorizontal + 4
+        x: 12; y: 18; width: 480; height: Commons.Style.bar.sizeHorizontal + 4
         color: Commons.Color.bar.background
         border.width: 1
         border.color: Commons.Color.muted
@@ -58,7 +58,7 @@ ShellRoot {
 
       Rectangle {
         id: card
-        x: 12; y: barStrip.y + barStrip.height + 8; width: 416
+        x: 12; y: barStrip.y + barStrip.height + 8; width: 480
         height: (content.item ? content.item.implicitHeight : 0) + 24
         color: Commons.Color.popups.background
         border.width: 2

@@ -91,9 +91,18 @@ describe("config.json fail-closed security and init", () => {
     const dir = makeTempDir();
     const cfgPath = join(dir, "config.json");
 
-    const first = initConfigFile(cfgPath);
+    const first = initConfigFile(cfgPath, {
+      warnGpuPercent: 90,
+      urgentGpuPercent: 96,
+      warnRamAvailableGib: 16,
+      urgentRamAvailableGib: 8,
+    });
     expect(first.created).toBe(true);
     expect(statSync(cfgPath).mode & 0o777).toBe(0o600);
+    const seeded = loadPluginConfig(cfgPath);
+    expect(seeded.config.publicConfig.warnGpuPercent).toBe(90);
+    expect(seeded.config.publicConfig.urgentRamAvailableGib).toBe(8);
+    expect(seeded.explicitThresholds.has("urgent_ram_available_gib")).toBe(true);
 
     // Simulate user edit + overly open permissions
     const custom = JSON.stringify({

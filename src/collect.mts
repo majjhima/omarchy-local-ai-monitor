@@ -16,6 +16,7 @@ import {
   type MonitorSnapshot,
   normalizeSnapshot,
   type PollTier,
+  recommendedThresholdsForHost,
   shortenModelName,
 } from "./model.mjs";
 import { httpRequest } from "./providers/http.mjs";
@@ -106,6 +107,24 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
     aiRssAnonBytes: procSummary.totalAiRssAnonBytes,
   });
   state.cpuSample = vitals.nextCpuSample;
+
+  // Apply host-aware default thresholds for any field not explicitly configured in config.json
+  const hostDefaults = recommendedThresholdsForHost(gpu, vitals.system.memTotalBytes);
+  const effectivePublicConfig = {
+    ...cfg.publicConfig,
+    warnGpuPercent: loadedCfg.explicitThresholds.has("warn_gpu_percent")
+      ? cfg.publicConfig.warnGpuPercent
+      : hostDefaults.warnGpuPercent,
+    urgentGpuPercent: loadedCfg.explicitThresholds.has("urgent_gpu_percent")
+      ? cfg.publicConfig.urgentGpuPercent
+      : hostDefaults.urgentGpuPercent,
+    warnRamAvailableGib: loadedCfg.explicitThresholds.has("warn_ram_available_gib")
+      ? cfg.publicConfig.warnRamAvailableGib
+      : hostDefaults.warnRamAvailableGib,
+    urgentRamAvailableGib: loadedCfg.explicitThresholds.has("urgent_ram_available_gib")
+      ? cfg.publicConfig.urgentRamAvailableGib
+      : hostDefaults.urgentRamAvailableGib,
+  };
 
   // 4. Probe all configured inference endpoints concurrently
   const endpointPromises = cfg.endpoints.map(async (ep): Promise<EndpointSnapshot> => {
@@ -214,7 +233,7 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
     ok: true,
     fetchedAtMs: nowMs,
     pollTier,
-    config: cfg.publicConfig,
+    config: effectivePublicConfig,
     gpu,
     system: vitals.system,
     endpoints,
@@ -229,7 +248,12 @@ async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
 
   if (args.initConfig) {
-    const res = initConfigFile();
+    const nvidiaRes = readNvidiaGpu({ pollTier: "active" });
+    const amdGpu = nvidiaRes ? null : readAmdGpuSysfs();
+    const gpu = nvidiaRes?.gpu ?? amdGpu ?? emptyGpuTelemetry();
+    const vitals = readSystemVitals({ prevCpuSample: null, nowMs: Date.now(), aiRssAnonBytes: 0 });
+    const hostDefaults = recommendedThresholdsForHost(gpu, vitals.system.memTotalBytes);
+    const res = initConfigFile(undefined, hostDefaults);
     process.stdout.write(`${JSON.stringify({ ok: true, ...res })}\n`);
     return;
   }

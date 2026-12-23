@@ -450,7 +450,7 @@ Ui.BarWidget {
     bar: root.bar
     owner: root
     open: root.opened
-    contentWidth: popup.fittedContentWidth(Commons.Style.space(416))
+    contentWidth: popup.fittedContentWidth(Commons.Style.space(480))
     contentHeight: popup.fittedContentHeight(Math.min(contentCol.implicitHeight, Commons.Style.space(780)))
 
     PopupContent {

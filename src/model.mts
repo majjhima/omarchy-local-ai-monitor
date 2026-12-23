@@ -921,6 +921,73 @@ export function computeMaxSlotFill(endpoint: EndpointSnapshot | null): SlotFillS
   };
 }
 
+export interface HostThresholdDefaults {
+  warnGpuPercent: number;
+  urgentGpuPercent: number;
+  warnRamAvailableGib: number;
+  urgentRamAvailableGib: number;
+}
+
+/**
+ * Selects sensible default GPU and System RAM warning/urgent thresholds based on the
+ * detected host hardware profile (used when config.json does not exist or omits a field).
+ */
+export function recommendedThresholdsForHost(
+  gpu: GpuTelemetry,
+  memTotalBytes: number,
+): HostThresholdDefaults {
+  const totalRamGib = memTotalBytes > 0 ? memTotalBytes / GIB : 0;
+
+  if (gpu.vendor !== "none" && gpu.unifiedMemory) {
+    if (totalRamGib >= 120) {
+      return {
+        warnGpuPercent: 90,
+        urgentGpuPercent: 96,
+        warnRamAvailableGib: 16,
+        urgentRamAvailableGib: 8,
+      };
+    }
+    if (totalRamGib >= 40) {
+      return {
+        warnGpuPercent: 85,
+        urgentGpuPercent: 94,
+        warnRamAvailableGib: 10,
+        urgentRamAvailableGib: 5,
+      };
+    }
+    const warnRam = totalRamGib > 0 ? Math.max(4, Math.round(totalRamGib * 0.25)) : 8;
+    const urgentRam = totalRamGib > 0 ? Math.max(2, Math.round(totalRamGib * 0.12)) : 4;
+    return {
+      warnGpuPercent: 85,
+      urgentGpuPercent: 94,
+      warnRamAvailableGib: warnRam,
+      urgentRamAvailableGib: urgentRam,
+    };
+  }
+
+  if (gpu.vendor !== "none") {
+    // Discrete GPU (VRAM does not draw from System RAM)
+    return {
+      warnGpuPercent: 88,
+      urgentGpuPercent: 95,
+      warnRamAvailableGib: totalRamGib >= 48 ? 12 : 8,
+      urgentRamAvailableGib: totalRamGib >= 48 ? 6 : 4,
+    };
+  }
+
+  // CPU-only / fallback host
+  const warnRam =
+    totalRamGib >= 48 ? 12 : totalRamGib > 0 ? Math.max(4, Math.round(totalRamGib * 0.25)) : 8;
+  const urgentRam =
+    totalRamGib >= 48 ? 6 : totalRamGib > 0 ? Math.max(2, Math.round(totalRamGib * 0.12)) : 4;
+  return {
+    warnGpuPercent: 85,
+    urgentGpuPercent: 95,
+    warnRamAvailableGib: warnRam,
+    urgentRamAvailableGib: urgentRam,
+  };
+}
+
 export function evaluatePressure(snapshot: MonitorSnapshot): PressureReport {
   const cfg = snapshot.config;
   const gpuPool = computeGpuBreakdown(snapshot.gpu).pool;

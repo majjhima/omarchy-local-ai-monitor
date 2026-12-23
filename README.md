@@ -102,11 +102,43 @@ Example configuration (mode `0600`):
 
 Speed history, remembered model memory sizes, favorites, rolling history samples, and counter baselines are stored separately in mode-`0600` `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (never stores credentials).
 
-### Threshold Options
+### Threshold Options & Host-Aware Defaults
+
+When `config.json` does not exist yet (or omits a threshold key), the plugin automatically selects sensible defaults based on your detected GPU topology and total RAM — and initializes new `config.json` files (`--init-config`) with those host-appropriate values. Any value you explicitly set in `config.json` always takes precedence.
 
 - `warn_gpu_percent` / `urgent_gpu_percent`: GPU pool usage % thresholds for warning / urgent highlights.
 - `warn_ram_available_gib` / `urgent_ram_available_gib`: Available System RAM (GiB) thresholds at or below which warning / urgent alerts trigger.
 - `stray_gpu_min_mib`: Minimum GPU memory (MiB, default `64`) required before an unrecognized non-desktop process (outside known AI names like `llama`, `ollama`, `vllm`, `whisper`, etc.) is surfaced as a **Stray** GPU-compute process on the Processes tab.
+
+Recommended baselines (assuming a typical desktop with a browser and editor running):
+
+| Host profile                                                    | `warn_gpu_percent` | `urgent_gpu_percent` | `warn_ram_available_gib` | `urgent_ram_available_gib` | Reasoning                                                                                                                                                    |
+| --------------------------------------------------------------- | -----------------: | -------------------: | -----------------------: | -------------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Large unified AMD APU** (`>= 120 GiB` RAM, e.g. 128–192 GiB)  |               `90` |                 `96` |                     `16` |                        `8` | 90% still leaves ~15–18 GiB GTT headroom; 16 GiB free RAM absorbs browser/IDE spikes, while <8 GiB begins evicting hot `mmap` weights and hitting swap/zram. |
+| **Mid-size unified AMD APU** (`40–119 GiB` RAM, e.g. 48–64 GiB) |               `85` |                 `94` |                     `10` |                        `5` | Balances large GTT model allocations against desktop headroom without premature alerts.                                                                      |
+| **Discrete GPU** (e.g. 8–24 GiB NVIDIA/AMD VRAM, 32 GiB RAM)    |               `88` |                 `95` |                      `8` |                        `4` | Discrete VRAM is packed tightly by design (~95% is near OOM) and does not draw from System RAM, so RAM pressure is purely OS + apps + `RssAnon`.             |
+
+## Launching CLI Agent Harnesses with the Active Model
+
+If you run `llama.cpp` in router mode and switch models from the bar widget, you can launch CLI agent harnesses such as `omp`, `pi`, or other tools that accept `--model` directly against whichever model is currently `loaded` instead of their last-used model.
+
+Example shell function (adjust the provider name and endpoint URL to match your harness config):
+
+```bash
+omp-local() {
+  local active
+  active=$(curl -sf --max-time 2 http://127.0.0.1:9931/v1/models \
+    | jq -r '.data[] | select(.status.value == "loaded") | .id' \
+    | head -n 1)
+  if [[ -n "$active" ]]; then
+    omp --model="local-llama/$active" "$@"
+  else
+    omp "$@"
+  fi
+}
+```
+
+The same pattern works with `pi` (e.g., `pi --model="local-llama/$active" "$@"`) and other CLI agent harnesses, and can point at a remote HTTPS router endpoint (`https://gpu-host.example.test:9931/v1/models`) from laptops. Because `GET /v1/models` is read-only, checking the active model will not trigger `--models-autoload`.
 
 ## Shortcuts
 

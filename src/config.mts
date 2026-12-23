@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import {
   defaultPublicConfig,
   type EndpointKind,
+  type HostThresholdDefaults,
   type PublicConfig,
   sanitizePlainText,
 } from "./model.mjs";
@@ -41,6 +42,7 @@ export interface LoadedConfigResult {
   configPath: string;
   warning: string;
   secrets: string[];
+  explicitThresholds: Set<string>;
 }
 
 const MAX_CONFIG_BYTES = 64 * 1024;
@@ -114,7 +116,9 @@ export function defaultPluginConfig(): PluginConfig {
   };
 }
 
-export function defaultConfigFileTemplate(): Record<string, unknown> {
+export function defaultConfigFileTemplate(
+  hostThresholds?: HostThresholdDefaults,
+): Record<string, unknown> {
   return {
     endpoints: [
       {
@@ -143,10 +147,10 @@ export function defaultConfigFileTemplate(): Record<string, unknown> {
       poll_idle_sec: 30,
     },
     thresholds: {
-      warn_gpu_percent: 85,
-      urgent_gpu_percent: 95,
-      warn_ram_available_gib: 12,
-      urgent_ram_available_gib: 4,
+      warn_gpu_percent: hostThresholds?.warnGpuPercent ?? 85,
+      urgent_gpu_percent: hostThresholds?.urgentGpuPercent ?? 95,
+      warn_ram_available_gib: hostThresholds?.warnRamAvailableGib ?? 12,
+      urgent_ram_available_gib: hostThresholds?.urgentRamAvailableGib ?? 4,
       stray_gpu_min_mib: 64,
     },
     tools: {
@@ -173,7 +177,11 @@ function boolOr(v: unknown, def: boolean): boolean {
   return typeof v === "boolean" ? v : def;
 }
 
-function parseConfigJson(raw: unknown): { config: PluginConfig; warnings: string[] } {
+function parseConfigJson(raw: unknown): {
+  config: PluginConfig;
+  warnings: string[];
+  explicitThresholds: Set<string>;
+} {
   const obj = asObj(raw);
   const warnings: string[] = [];
   const def = defaultPluginConfig();
@@ -183,6 +191,19 @@ function parseConfigJson(raw: unknown): { config: PluginConfig; warnings: string
   const polling = asObj(obj.polling);
   const thresholds = asObj(obj.thresholds);
   const tools = asObj(obj.tools);
+
+  const explicitThresholds = new Set<string>();
+  const thresholdKeys = [
+    "warn_gpu_percent",
+    "urgent_gpu_percent",
+    "warn_ram_available_gib",
+    "urgent_ram_available_gib",
+  ] as const;
+  for (const key of thresholdKeys) {
+    if (thresholds[key] !== undefined && Number.isFinite(Number(thresholds[key]))) {
+      explicitThresholds.add(key);
+    }
+  }
 
   const publicConfig: PublicConfig = {
     showBarSpeed: boolOr(display.show_bar_speed, defPub.showBarSpeed),
@@ -273,7 +294,7 @@ function parseConfigJson(raw: unknown): { config: PluginConfig; warnings: string
     endpoints = def.endpoints;
   }
 
-  return { config: { endpoints, publicConfig }, warnings };
+  return { config: { endpoints, publicConfig }, warnings, explicitThresholds };
 }
 
 function readPrivateJsonFile(filePath: string): {
@@ -341,7 +362,7 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()): LoadedCon
   const def = defaultPluginConfig();
   const read = readPrivateJsonFile(configPath);
   if (read.status === "missing") {
-    return { config: def, configPath, warning: "", secrets: [] };
+    return { config: def, configPath, warning: "", secrets: [], explicitThresholds: new Set() };
   }
   if (read.status !== "ok" || read.text === undefined) {
     return {
@@ -349,17 +370,19 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()): LoadedCon
       configPath,
       warning: read.warning ?? "Unsafe config.json ignored",
       secrets: [],
+      explicitThresholds: new Set(),
     };
   }
   try {
     const parsed = JSON.parse(read.text) as unknown;
-    const { config, warnings } = parseConfigJson(parsed);
+    const { config, warnings, explicitThresholds } = parseConfigJson(parsed);
     const secrets = config.endpoints.map((ep) => ep.apiKey).filter((k) => k.length > 0);
     return {
       config,
       configPath,
       warning: warnings.join("; "),
       secrets,
+      explicitThresholds,
     };
   } catch {
     return {
@@ -367,18 +390,22 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()): LoadedCon
       configPath,
       warning: "Malformed JSON in config.json; using defaults",
       secrets: [],
+      explicitThresholds: new Set(),
     };
   }
 }
 
-export function initConfigFile(configPath = getDefaultConfigPath()): {
+export function initConfigFile(
+  configPath = getDefaultConfigPath(),
+  hostThresholds?: HostThresholdDefaults,
+): {
   created: boolean;
   repaired: boolean;
   path: string;
 } {
   const dir = dirname(configPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const content = `${JSON.stringify(defaultConfigFileTemplate(), null, 2)}\n`;
+  const content = `${JSON.stringify(defaultConfigFileTemplate(hostThresholds), null, 2)}\n`;
   try {
     writeFileSync(configPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
     return { created: true, repaired: false, path: configPath };

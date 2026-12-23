@@ -5,7 +5,7 @@ import { readAmdGpuSysfs } from "./hardware/amdgpu.mjs";
 import { readNvidiaGpu } from "./hardware/nvidia.mjs";
 import { redactSecretValues } from "./hardware/redact.mjs";
 import { readSystemVitals, rollupAndClassifyAiProcesses, scanLocalProcProcesses, } from "./hardware/system.mjs";
-import { emptyGpuTelemetry, normalizeSnapshot, shortenModelName, } from "./model.mjs";
+import { emptyGpuTelemetry, normalizeSnapshot, recommendedThresholdsForHost, shortenModelName, } from "./model.mjs";
 import { httpRequest } from "./providers/http.mjs";
 import { appendHistorySample, loadLocalState, saveLocalState, speedCacheKey, toggleFavoriteModel, updateMemoryCache, } from "./state.mjs";
 export function parseCliArgs(argv) {
@@ -68,6 +68,23 @@ export async function collectSnapshot(pollTier) {
         aiRssAnonBytes: procSummary.totalAiRssAnonBytes,
     });
     state.cpuSample = vitals.nextCpuSample;
+    // Apply host-aware default thresholds for any field not explicitly configured in config.json
+    const hostDefaults = recommendedThresholdsForHost(gpu, vitals.system.memTotalBytes);
+    const effectivePublicConfig = {
+        ...cfg.publicConfig,
+        warnGpuPercent: loadedCfg.explicitThresholds.has("warn_gpu_percent")
+            ? cfg.publicConfig.warnGpuPercent
+            : hostDefaults.warnGpuPercent,
+        urgentGpuPercent: loadedCfg.explicitThresholds.has("urgent_gpu_percent")
+            ? cfg.publicConfig.urgentGpuPercent
+            : hostDefaults.urgentGpuPercent,
+        warnRamAvailableGib: loadedCfg.explicitThresholds.has("warn_ram_available_gib")
+            ? cfg.publicConfig.warnRamAvailableGib
+            : hostDefaults.warnRamAvailableGib,
+        urgentRamAvailableGib: loadedCfg.explicitThresholds.has("urgent_ram_available_gib")
+            ? cfg.publicConfig.urgentRamAvailableGib
+            : hostDefaults.urgentRamAvailableGib,
+    };
     // 4. Probe all configured inference endpoints concurrently
     const endpointPromises = cfg.endpoints.map(async (ep) => {
         const provider = getProvider(ep.kind);
@@ -171,7 +188,7 @@ export async function collectSnapshot(pollTier) {
         ok: true,
         fetchedAtMs: nowMs,
         pollTier,
-        config: cfg.publicConfig,
+        config: effectivePublicConfig,
         gpu,
         system: vitals.system,
         endpoints,
@@ -184,7 +201,12 @@ export async function collectSnapshot(pollTier) {
 async function main() {
     const args = parseCliArgs(process.argv.slice(2));
     if (args.initConfig) {
-        const res = initConfigFile();
+        const nvidiaRes = readNvidiaGpu({ pollTier: "active" });
+        const amdGpu = nvidiaRes ? null : readAmdGpuSysfs();
+        const gpu = nvidiaRes?.gpu ?? amdGpu ?? emptyGpuTelemetry();
+        const vitals = readSystemVitals({ prevCpuSample: null, nowMs: Date.now(), aiRssAnonBytes: 0 });
+        const hostDefaults = recommendedThresholdsForHost(gpu, vitals.system.memTotalBytes);
+        const res = initConfigFile(undefined, hostDefaults);
         process.stdout.write(`${JSON.stringify({ ok: true, ...res })}\n`);
         return;
     }

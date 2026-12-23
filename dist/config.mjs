@@ -69,7 +69,7 @@ export function defaultPluginConfig() {
         publicConfig: defaultPublicConfig(),
     };
 }
-export function defaultConfigFileTemplate() {
+export function defaultConfigFileTemplate(hostThresholds) {
     return {
         endpoints: [
             {
@@ -98,10 +98,10 @@ export function defaultConfigFileTemplate() {
             poll_idle_sec: 30,
         },
         thresholds: {
-            warn_gpu_percent: 85,
-            urgent_gpu_percent: 95,
-            warn_ram_available_gib: 12,
-            urgent_ram_available_gib: 4,
+            warn_gpu_percent: hostThresholds?.warnGpuPercent ?? 85,
+            urgent_gpu_percent: hostThresholds?.urgentGpuPercent ?? 95,
+            warn_ram_available_gib: hostThresholds?.warnRamAvailableGib ?? 12,
+            urgent_ram_available_gib: hostThresholds?.urgentRamAvailableGib ?? 4,
             stray_gpu_min_mib: 64,
         },
         tools: {
@@ -134,6 +134,18 @@ function parseConfigJson(raw) {
     const polling = asObj(obj.polling);
     const thresholds = asObj(obj.thresholds);
     const tools = asObj(obj.tools);
+    const explicitThresholds = new Set();
+    const thresholdKeys = [
+        "warn_gpu_percent",
+        "urgent_gpu_percent",
+        "warn_ram_available_gib",
+        "urgent_ram_available_gib",
+    ];
+    for (const key of thresholdKeys) {
+        if (thresholds[key] !== undefined && Number.isFinite(Number(thresholds[key]))) {
+            explicitThresholds.add(key);
+        }
+    }
     const publicConfig = {
         showBarSpeed: boolOr(display.show_bar_speed, defPub.showBarSpeed),
         showBarGpuMem: boolOr(display.show_bar_gpu_mem, defPub.showBarGpuMem),
@@ -205,7 +217,7 @@ function parseConfigJson(raw) {
     else {
         endpoints = def.endpoints;
     }
-    return { config: { endpoints, publicConfig }, warnings };
+    return { config: { endpoints, publicConfig }, warnings, explicitThresholds };
 }
 function readPrivateJsonFile(filePath) {
     const dir = dirname(filePath);
@@ -269,7 +281,7 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()) {
     const def = defaultPluginConfig();
     const read = readPrivateJsonFile(configPath);
     if (read.status === "missing") {
-        return { config: def, configPath, warning: "", secrets: [] };
+        return { config: def, configPath, warning: "", secrets: [], explicitThresholds: new Set() };
     }
     if (read.status !== "ok" || read.text === undefined) {
         return {
@@ -277,17 +289,19 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()) {
             configPath,
             warning: read.warning ?? "Unsafe config.json ignored",
             secrets: [],
+            explicitThresholds: new Set(),
         };
     }
     try {
         const parsed = JSON.parse(read.text);
-        const { config, warnings } = parseConfigJson(parsed);
+        const { config, warnings, explicitThresholds } = parseConfigJson(parsed);
         const secrets = config.endpoints.map((ep) => ep.apiKey).filter((k) => k.length > 0);
         return {
             config,
             configPath,
             warning: warnings.join("; "),
             secrets,
+            explicitThresholds,
         };
     }
     catch {
@@ -296,13 +310,14 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()) {
             configPath,
             warning: "Malformed JSON in config.json; using defaults",
             secrets: [],
+            explicitThresholds: new Set(),
         };
     }
 }
-export function initConfigFile(configPath = getDefaultConfigPath()) {
+export function initConfigFile(configPath = getDefaultConfigPath(), hostThresholds) {
     const dir = dirname(configPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const content = `${JSON.stringify(defaultConfigFileTemplate(), null, 2)}\n`;
+    const content = `${JSON.stringify(defaultConfigFileTemplate(hostThresholds), null, 2)}\n`;
     try {
         writeFileSync(configPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
         return { created: true, repaired: false, path: configPath };

@@ -17,6 +17,7 @@ import {
   formatModelMemoryLabel,
   formatTokPerSec,
   normalizeSnapshot,
+  recommendedThresholdsForHost,
   sanitizePlainText,
   shortenModelName,
   sortModelsForDisplay,
@@ -106,6 +107,32 @@ describe("pressure, severity, and adaptive polling", () => {
     expect(highP.ramUrgent).toBe(true);
     expect(highP.level).toBe("urgent");
     expect(evaluateSeverity(highThresholdSnap)).toBe("urgent");
+  });
+
+  it("computes dynamic host-aware threshold defaults across APU, discrete NVIDIA, and CPU hosts", () => {
+    const largeApu = buildPreviewSnapshot("generating");
+    expect(recommendedThresholdsForHost(largeApu.gpu, 188 * GIB)).toEqual({
+      warnGpuPercent: 90,
+      urgentGpuPercent: 96,
+      warnRamAvailableGib: 16,
+      urgentRamAvailableGib: 8,
+    });
+
+    const midApu = buildPreviewSnapshot("idle");
+    expect(recommendedThresholdsForHost(midApu.gpu, 54.6 * GIB)).toEqual({
+      warnGpuPercent: 85,
+      urgentGpuPercent: 94,
+      warnRamAvailableGib: 10,
+      urgentRamAvailableGib: 5,
+    });
+
+    const nvidia = buildPreviewSnapshot("nvidia");
+    expect(recommendedThresholdsForHost(nvidia.gpu, 31.2 * GIB)).toEqual({
+      warnGpuPercent: 88,
+      urgentGpuPercent: 95,
+      warnRamAvailableGib: 8,
+      urgentRamAvailableGib: 4,
+    });
   });
 
   it("selects fast polling when popup is open or generating, active when ready, idle when unloaded", () => {
