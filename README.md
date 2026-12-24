@@ -22,8 +22,6 @@ An [Omarchy](https://omarchy.org/) shell bar-widget plugin (`io.github.majjhima.
 
 ## Installation
 
-Requires Omarchy 4.5 / 4.6+ and Node.js 22+ (no build step or `node_modules` required at runtime):
-
 ```bash
 omarchy plugin add https://github.com/majjhima/omarchy-local-ai-monitor
 omarchy bar put io.github.majjhima.local-ai-monitor --section right
@@ -33,6 +31,28 @@ To remove:
 
 ```bash
 omarchy plugin remove io.github.majjhima.local-ai-monitor
+```
+
+### Requirements & Dependencies
+
+- **Required:** Omarchy 4.5 / 4.6+ and Node.js 22+ (zero runtime `node_modules` and no build step required).
+- **Optional:**
+  - `llama.cpp` server in router or standalone mode (local or remote over HTTPS)
+  - `nvidia-smi` for discrete NVIDIA GPU telemetry
+  - `systemctl --user` and `journalctl` for optional user service controls and log viewing
+  - `btop`, `amdgpu_top`, and `xdg-terminal-exec` (or your configured terminal) for diagnostic launchers
+
+### Optional `llama.cpp` Router Setup
+
+If you want to run a local `llama.cpp` router service managed by user systemd, sanitized starter templates are included in [examples/llama-router.service](examples/llama-router.service) and [examples/models.ini](examples/models.ini). These are purely optional references — the plugin never installs or modifies your systemd units or `llama.cpp` configuration.
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.config/llama.cpp
+cp examples/llama-router.service ~/.config/systemd/user/llama-router.service
+cp examples/models.ini ~/.config/llama.cpp/models.ini
+# Edit both files for your binary path, models, and memory limit, then:
+systemctl --user daemon-reload
+systemctl --user enable --now llama-router.service
 ```
 
 ## Configuration
@@ -57,7 +77,7 @@ Example configuration (mode `0600`):
       "base_url": "http://127.0.0.1:9931",
       "api_key": "",
       "allow_insecure_http": false,
-      "systemd_unit": "llama-router.service",
+      "systemd_unit": "",
       "systemd_scope": "user",
       "unload_before_load": true
     },
@@ -159,8 +179,8 @@ The same pattern works with `pi` (e.g., `pi --model="local-llama/$active" "$@"`)
 
 ## Security & Privacy Disclosure
 
-- **Zero root privileges:** Reads standard Linux `/sys/class/drm`, `/proc`, and optional `nvidia-smi` / `systemctl --user`.
-- **Fail-closed config security:** Verifies `config.json` is a regular, user-owned, mode-`0600` file (no symlinks, `<= 64 KiB`) before reading any bytes; secrets are never loaded into QML memory, printed in logs, or saved to `state.json`.
+- **Zero root privileges:** No sudo or pkexec is required. Reads standard Linux `/sys/class/drm`, `/proc`, and optional `nvidia-smi` / `systemctl --user`.
+- **Fail-closed config & state security:** Before reading any bytes from `config.json` (or `state.json`), verifies the parent directory is a real, user-owned, non-group/world-writable directory and opens the file with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, checking `fstatSync` for a regular file, current UID ownership, private mode `(mode & 0o7077) === 0`, and bounded chunked reads (`<= 64 KiB` for config, `<= 256 KiB` for state). `--init-config` rejects writable/special-mode existing files and safely tightens owned read-open files (`0644 -> 0600`, `0444 -> 0400`) without overwriting contents. Secrets are never loaded into QML memory, printed in logs, or saved to `state.json`.
 - **Strict network boundaries:** Only contacts endpoints explicitly listed in `config.json` (default `http://127.0.0.1:9931`). Remote endpoints require `https://` unless `"allow_insecure_http": true` is explicitly set; HTTP `3xx` redirects are refused so bearer tokens can never be forwarded; all responses are timeout- and size-bounded.
 - **UI & command safety:** Every QML text element enforces `Text.PlainText`, tooltip/notification sinks are sanitized against markup, CLI process lines have secrets redacted, `systemd_unit` names are strictly validated, and all terminal launches use `Commons.Util.shellQuote`.
 

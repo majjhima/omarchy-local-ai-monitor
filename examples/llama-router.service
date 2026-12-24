@@ -1,0 +1,22 @@
+# Example user systemd unit for llama.cpp router mode.
+# Copy to ~/.config/systemd/user/llama-router.service and adjust paths/flags for your host,
+# then run: systemctl --user daemon-reload && systemctl --user enable --now llama-router.service
+#
+# Note: Local AI Monitor auto-detects llama-router.service once installed (LoadState=loaded)
+# when no config.json exists yet, or configure "systemd_unit": "llama-router.service" in config.json.
+
+[Unit]
+Description=llama.cpp router service
+After=network-online.target
+
+[Service]
+Type=simple
+# Replace %h/.local/bin/llama with your llama binary path (or llama-server --models-preset ...)
+ExecStart=%h/.local/bin/llama service run --models-preset %h/.config/llama.cpp/models.ini --models-max 1 --models-autoload --metrics --no-ui --host 127.0.0.1 --port 9931
+Restart=on-failure
+RestartSec=5
+# Optional: cap memory usage appropriately for your system (e.g. 48G on a 64 GiB host)
+# MemoryMax=48G
+
+[Install]
+WantedBy=default.target

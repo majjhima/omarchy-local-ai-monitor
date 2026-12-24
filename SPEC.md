@@ -66,21 +66,23 @@ All local hardware telemetry is auto-detected at runtime with zero root privileg
     - Live throughput metrics: `promptTokPerSec`, `genTokPerSec`, recent rolling `min`/`avg`/`max` generation `tok/s`, `requestsProcessing`, `requestsDeferred`, `kvPreemptions`.
 - **`llama.cpp` Provider (`src/providers/llama-cpp.mts`):**
   - Supports **router mode** (`llama service run` / `llama-server --models-preset`, default `http://127.0.0.1:9931`, optional unit `llama-router.service`) and **standalone mode** (`llama-server -m ...`).
-  - **`GET /v1/models`:** Detects router mode when model entries include `status.value` (`loaded`, `loading`, `sleeping`, `unloaded`). Extracts configured `ctx-size` from `meta.n_ctx`, `status.args` (`--ctx-size`), or `status.preset`, plus `architecture.input_modalities`, `sidecars`, and `source`.
-  - **`GET /metrics` (standalone) / `GET /metrics?model=<id>` (router):** Parses Prometheus text metrics (`llamacpp:prompt_tokens_total`, `llamacpp:prompt_seconds_total`, `llamacpp:tokens_predicted_total`, `llamacpp:tokens_predicted_seconds_total`, `llamacpp:prompt_tokens_seconds`, `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_processing`, `llamacpp:requests_deferred`, `llamacpp:n_tokens_max`, `llamacpp:kv_preemptions_total`). Computes instantaneous interval `tok/s` from counter deltas between polls (falling back to reported averages when counters have not advanced) and updates rolling recent `min`/`avg`/`max`.
-  - **`GET /slots` (standalone) / `GET /slots?model=<id>` (router):** Reads `n_ctx`, `n_prompt_tokens` / `n_prompt_tokens_processed`, and `is_processing` to compute live context fullness %.
+  - **`GET /v1/models`:** Detects router mode when model entries include `status.value` (`loaded`, `loading`, `sleeping`, `unloaded`). Measures round-trip `latencyMs`. Extracts configured `ctx-size` from `meta.n_ctx`, `status.args` (`--ctx-size`), or `status.preset`, plus `architecture.input_modalities`, `sidecars`, and `source`.
+  - **`GET /props` (standalone) / `GET /props?model=<id>` (router):** Sleep-safe query run alongside `/metrics` and `/slots` only when a model is actively `loaded`; extracts `build_info`, `total_slots`, and fallback `default_generation_settings.n_ctx`.
+  - **`GET /metrics` (standalone) / `GET /metrics?model=<id>` (router):** Parses Prometheus text metrics (`llamacpp:prompt_tokens_total`, `llamacpp:prompt_seconds_total`, `llamacpp:tokens_predicted_total`, `llamacpp:tokens_predicted_seconds_total`, `llamacpp:prompt_tokens_seconds`, `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_processing`, `llamacpp:requests_deferred`, `llamacpp:n_tokens_max`, `llamacpp:kv_preemptions_total`, `llamacpp:kv_cache_usage_ratio`, `llamacpp:kv_cache_tokens`). Computes instantaneous interval `tok/s` from counter deltas between polls (falling back to reported averages when counters have not advanced), preserves session token totals, tracks `metricsAvailable` on 403/404/501, and updates rolling recent `min`/`avg`/`max`.
+  - **`GET /slots` (standalone) / `GET /slots?model=<id>` (router):** Reads `n_ctx`, `n_prompt_tokens` / `n_prompt_tokens_processed`, and `is_processing` to compute live context fullness % and tracks `slotsAvailable` on 403/404/501.
   - **Lifecycle actions (`POST /models/load`, `POST /models/unload`):**
     - Sends JSON `{"model": "<id>"}` with strict timeout and status validation.
     - **Single-model swap safety:** When switching models on a router endpoint with `unload_before_load` enabled (default `true`), explicitly unloads currently loaded model(s) before issuing `POST /models/load`, and serializes actions in the UI so double-clicks cannot race.
 - **Multi-Endpoint Support:**
-  - Supports one or more configured endpoints in `config.json` (default: single local `llama.cpp` endpoint at `http://127.0.0.1:9931` with optional `systemd_unit: "llama-router.service"`).
-  - Optional remote endpoints (e.g., another machine on a LAN or private VPN) allow laptops to inspect and switch models running on a remote workstation while still displaying local host GPU/RAM vitals.
-- **Cached per-`(model, ctx)` Speed History:**
-  - Persisted at `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (atomic temp-file + `renameSync`, mode `0600`, bounded to 200 speed entries).
-  - Keyed by `(endpointId, modelId, ctxSize)` storing `lastGenTokPerSec`, `lastPromptTokPerSec`, `minGenTokPerSec`, `avgGenTokPerSec`, `maxGenTokPerSec`, `sampleCount`, and `updatedAtMs` (also stores prior `/proc/stat` CPU counters and metric counter baselines for accurate deltas).
-  - Displayed alongside unloaded models in the model picker so users can see expected speed before loading.
-- **Systemd-Aware "Unload / Free Memory" & Service Controls:**
-  - **Unload action:** Calls provider `unloadModel` via HTTP API first.
+  - Supports one or more configured endpoints in `config.json` (default: single local `llama.cpp` endpoint at `http://127.0.0.1:9931`; `systemd_unit` defaults to `""` unless `llama-router.service` is detected as `LoadState=loaded`).
+  - Optional remote endpoints (non-loopback hosts, e.g., another machine on a LAN or private VPN) allow laptops to inspect and switch models running on a remote workstation with dedicated remote Overview telemetry while hiding local GPU/RAM/Processes UI.
+- **Cached per-`(model, ctx)` Speed, Memory, Favorites & Rolling History:**
+  - Persisted at `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (atomic temp-file `wx` + `renameSync`, mode `0600`, private directory checks, bounded `<= 256 KiB`).
+  - Persists `speedCache` (keyed by `(endpointId, modelId, ctxSize)` storing `last`/`min`/`avg`/`max` `tok/s`, `sampleCount`, `updatedAtMs`), `memoryCache` (observed resident memory per model), `favoriteModels`, local `history` samples, per-endpoint `endpointHistory` samples, prior `/proc/stat` `cpuSample`, and `metricBaselines`.
+  - Displayed alongside unloaded models in the model picker so users can see expected speed and memory footprint before loading.
+- **Systemd-Aware Service Controls:**
+  - Detects unit presence via `systemctl [--user] show -p LoadState -p ActiveState --value <unit>` so uninstalled units (`LoadState !== "loaded"`) do not show inactive service controls, while loaded-but-stopped units remain startable.
+  - **Unload action:** Calls provider `unloadModel` via HTTP API and waits until the child process exits before returning.
   - **Free Memory / Stop Unit action:** Unloads active models via API, then stops the configured `systemd_unit` via `systemctl --user stop <unit>` (or `systemctl stop` only if explicitly configured as system scope and permitted; never escalates privileges) so systemd's `Restart=on-failure` does not immediately respawn a killed server.
   - **Start / Restart & Log Viewer:** Configurable systemd unit start/restart, live log viewer (`journalctl --user -u <unit> -f`), and optional system monitor launchers (`btop`, `amdgpu_top`) opened via the user's terminal launcher with `Commons.Util.shellQuote(...)`.
 
@@ -104,32 +106,36 @@ All local hardware telemetry is auto-detected at runtime with zero root privileg
   - `active: true` (urgent color) on memory pressure urgent threshold or endpoint/action error; dimmed/warning cue on warning threshold or sleeping state; accent highlight while actively generating.
 - **Hover tooltip:** Sanitized plain-text summary (state, active model, live/cached `tok/s`, GPU VRAM+GTT or NVIDIA VRAM, RAM available, context fullness).
 - **Mouse shortcuts:**
-  - **Left-click:** Toggle the detail `Ui.PopupCard`.
-  - **Right-click:** Immediately unload the active model on the selected endpoint (safe no-op if no model is loaded).
+  - **Left-click:** Toggle the detail `Ui.KeyboardPanel` popup (`PopupPanel.qml`).
   - **Middle-click:** Force an immediate refresh.
 
-### Detail Popup (`Ui.PopupCard` + `PopupContent.qml`)
+### Detail Popup (`PopupPanel.qml` / `Ui.KeyboardPanel` + `PopupContent.qml`)
 
 - **Header:** Icon, title (**Local AI Monitor**), lifecycle state pill, endpoint selector chips (shown when multiple endpoints are configured), manual refresh button, and config editor button.
 - **Tabs:**
   1. **`Overview` (default):**
-     - **Active Engine & Throughput card:** Active model name, preset `ctx-size`, input/output modalities, live prompt & generation `tok/s` (plus recent `min`/`avg`/`max`), active slot context fill bar (`used / n_ctx`), and quick **Unload** / **Free Memory** actions.
-     - **GPU Memory card (3-tier bar):** `AI / Other / Free` stacked progress bar; on AMD APUs shows combined `VRAM + GTT` pool with dedicated `VRAM` and shared `GTT` sub-lines; on NVIDIA shows dedicated `VRAM`; plus GPU busy %, temperature, power (W), and clock (MHz).
-     - **System Memory & CPU card (3-tier bar):** `AI / Other / Free` stacked RAM bar (`RssAnon`-accurate), available RAM warning callout when below threshold, CPU %, and optional swap/zram readout.
+     - **Active Engine & Throughput card:** Active model name, preset `ctx-size`, input/output modalities, live prompt & generation `tok/s` (plus recent `min`/`avg`/`max`), active slot context fill bar (`used / n_ctx`), and quick **Unload** (or **Start Service** when a local installed unit is stopped).
+     - **Remote Endpoint card (remote endpoints only):** Clean host, `HTTPS`/`HTTP` transport badge, `/v1/models` RTT latency (`ms`), loaded/sleeping/loading model inventory counts, slot capacity, `build_info` from `/props`, and capability warnings when `/metrics` or `/slots` are disabled.
+     - **Slots & Session card (both local and remote when reachable with an active model):** Active/queued request counts, per-slot occupancy bars when multiple slots exist, session token totals (`prompt` / `gen`), KV cache usage %, KV preemptions (when `> 0`), and active model parameter count / memory footprint.
+     - **GPU Memory card (local endpoints only, 3-tier bar):** `AI / Other / Free` stacked progress bar with `GiB free` warn/urgent threshold lines and `Ui.PanelToolTip` hover tooltips; on AMD APUs shows combined `VRAM + GTT` pool with dedicated `VRAM` and shared `GTT` sub-lines; on NVIDIA shows dedicated `VRAM`; plus GPU busy %, temperature, power (W), and clock (MHz).
+     - **System Memory & CPU card (local endpoints only, 3-tier bar):** `AI / Other / Free` stacked RAM bar (`RssAnon`-accurate) with `GiB free` warn/urgent threshold lines and hover tooltips, CPU %, and optional swap/zram readout.
+     - **Activity History (local) / Remote Activity (remote):** 5-minute rolling `SparklineGraph` tiles with explicit visual gaps — `GPU Mem`, `System RAM`, and `Gen Speed` for local endpoints; `Gen Speed`, `Context %`, and `Latency ms` for remote endpoints.
   2. **`Models (N)`:**
-     - Scrollable, keyboard-navigable list of all models from the selected endpoint (loaded/loading/sleeping pinned first, then preset models, then cached models).
-     - Each row displays model display name, status badge, configured `ctx-size`, modality badges (`text`, `image`, `audio`, `video`), cached `(model, ctx)` `tok/s` when unloaded, and 1-click **Load** / **Switch** / **Unload** button.
-  3. **`Processes (N)`:**
+     - Scrollable, keyboard-navigable list of all models from the selected endpoint (loaded/loading/sleeping pinned first, then favorites `★`, then preset models, then cached models).
+     - Each row displays favorite toggle (`★`/`☆`), model display name, observed or estimated memory footprint, configured `ctx-size`, modality badges (`text`, `image`, `audio`, `video`), cached `(model, ctx)` `tok/s` when unloaded, and 1-click **Load** / **Switch** / **Unload** button.
+     - Context-aware hint line omits `l logs` when no installed systemd unit is present.
+  3. **`Processes (N)` (local endpoints only; hidden when a remote endpoint is active):**
      - Local AI & GPU-compute process table with child-PID rollup (parent server + worker count, resident VRAM/GTT, `RssAnon`, redacted command line) and highlighted badge for stray AI processes outside configured endpoints.
-     - Service & diagnostic controls: systemd `Start` / `Stop` / `Restart`, **View Logs** (`journalctl`), **Open Config**, and optional **btop** / **amdgpu_top** launchers.
+     - Service & diagnostic controls: systemd `Start` / `Stop` / `Restart` and **View Logs** (`journalctl`) gated on `LoadState=loaded`, plus **Open Config** and optional **btop** / **amdgpu_top** launchers.
 - **Keyboard-first navigation (while popup is open):**
-  - `Up` / `Down` (and `j` / `k`): move selection across models.
-  - `Enter` / `Space`: load/switch to the selected model (or unload if already active).
+  - `Tab` / `Shift+Tab` (and `Backtab`): cycle configured endpoints.
+  - `Left` / `Right` (routed through `Commons.Util.readingKey(event)` for RTL compatibility): switch between available tabs.
+  - `Up` / `Down` (and `j` / `k`): move selection across models when on the **Models** tab.
+  - `Enter` / `Space`: load/switch to the selected model (or unload if already active) on the **Models** tab.
+  - `f`: toggle favorite (`★`) on the selected model on the **Models** tab.
   - `u`: unload active model.
   - `r`: refresh immediately.
-  - `l`: open service logs in terminal.
-  - `1` / `2` / `3` or `Tab`: switch between `Overview`, `Models`, and `Processes`.
-  - `Left` / `Right` routed through `Commons.Util.readingKey(event)` for RTL compatibility.
+  - `l`: open service logs in terminal (when an installed systemd unit is configured).
   - `Escape`: close popup.
 - **Footer:** Locale-formatted last-updated timestamp (`Qt.locale(Commons.I18n.formatLocale)`), active endpoint host, and sanitized error/warning banner (e.g., endpoint unreachable, memory pressure warning, or unsafe `config.json` permissions).
 
@@ -197,14 +203,14 @@ No environment variable overrides, no `shell.json` widget settings, and never re
 }
 ```
 
-- **Default zero-config operation:** If `config.json` does not exist yet, the plugin runs out of the box with the default local `llama.cpp` endpoint (`http://127.0.0.1:9931`, `llama-router.service`) and auto-detected local GPU/RAM telemetry — no mandatory setup step required.
+- **Default zero-config operation:** If `config.json` does not exist yet, the plugin runs out of the box with the default local `llama.cpp` endpoint (`http://127.0.0.1:9931`; `systemd_unit` auto-detected only if `llama-router.service` is `LoadState=loaded`, otherwise `""`) and auto-detected local GPU/RAM telemetry — no mandatory setup step required.
 - **Bootstrap & live reload:** Clicking **Open Config** runs `node dist/collect.mjs --init-config && omarchy-launch-editor <configPath>`. `BarWidget.qml` watches `config.json` via `FileView { watchChanges: true; preload: false }` so edits reload automatically without ever loading secret API keys into QML memory.
-- **Fail-closed descriptor verification:** Before reading `config.json`, the collector verifies config directory ownership (`lstatSync`) and opens `config.json` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, then checks `fstatSync` for regular file, current UID ownership, size `<= 64 KiB`, and private permissions `(mode & 0o7077) === 0`. Unsafe files fail closed with an actionable warning (`chmod 600`); `--init-config` creates missing files atomically (`wx`, mode `0600`) and repairs owned read-open files via `fchmodSync` without overwriting user content.
+- **Fail-closed descriptor verification:** Before reading any bytes from `config.json`, the collector verifies the config directory via `lstatSync` (real non-symlink directory, owned by current effective UID, not group/world-writable `(mode & 0o0022) === 0`) and opens `config.json` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, then checks `fstatSync` for regular file, current effective UID ownership, size `<= 64 KiB`, and private permissions `(mode & 0o7077) === 0`, reading bounded chunks from the same descriptor. Unsafe files fail closed with an actionable warning (`chmod 600`); `--init-config` validates the directory, creates missing files atomically (`wx`, mode `0600`), rejects existing group/world-writable or special-mode files, and safely tightens owned read-open files (`0644 -> 0600`, `0444 -> 0400`) via `fchmodSync` without overwriting user content.
 
 ### State Cache (`state.json`)
 
-- Stored at `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (mode `0600`, atomic temp-file + rename, bounded `<= 256 KiB`).
-- Persists per-`(endpointId, modelId, ctxSize)` speed history, previous `/proc/stat` CPU counters, and previous `/metrics` counter baselines for accurate delta computation across collector runs.
+- Stored at `${XDG_STATE_HOME:-~/.local/state}/omarchy-local-ai-monitor/state.json` (mode `0600`, fail-closed private directory & descriptor checks, atomic `wx` temp-file + rename, bounded `<= 256 KiB`).
+- Persists `speedCache`, `memoryCache`, `favoriteModels`, local `history`, per-endpoint `endpointHistory`, previous `/proc/stat` `cpuSample`, and previous `/metrics` `metricBaselines` for accurate delta computation across collector runs.
 - Never stores API keys or unredacted command lines.
 
 ---
@@ -212,7 +218,7 @@ No environment variable overrides, no `shell.json` widget settings, and never re
 ## Tech Stack
 
 - **Host runtime:** Omarchy 4.5 / 4.6+ running Quickshell on Qt 6.12+.
-- **UI layer:** QML (`AiMonitorIcon.qml`, `BarWidget.qml`, `PopupContent.qml`, `PlainText.qml`) using `Ui.BarWidget`, `Ui.BarIconButton`, `Ui.PopupCard`, `Commons.Color`, `Commons.Style`, `Commons.I18n`, `Commons.Translations`, `Commons.Util`, `QtQuick.Shapes`, and `Quickshell.Io`.
+- **UI layer:** QML (`AiMonitorIcon.qml`, `BarWidget.qml`, `PopupPanel.qml`, `PopupContent.qml`, `PlainText.qml`, `SparklineGraph.qml`) using `Ui.BarWidget`, `Ui.BarIconButton`, `Ui.KeyboardPanel`, `Ui.PanelToolTip`, `Commons.Color`, `Commons.Style`, `Commons.I18n`, `Commons.Translations`, `Commons.Util`, `QtQuick.Shapes`, and `Quickshell.Io`.
 - **Collector & pure logic (100% TypeScript, zero runtime dependencies):**
   - Source authored in strict TypeScript under `src/*.mts`.
   - Compiled by `pnpm build` (`tsc -p tsconfig.build.json && node scripts/emit-qml-model.mjs`) into committed zero-dependency runtime artifacts:
@@ -250,6 +256,7 @@ omarchy agent look plugin ~/.config/omarchy/plugins/io.github.majjhima.local-ai-
 omarchy agent look plugin ~/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor --set previewState=amd-apu
 omarchy agent look plugin ~/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor --set previewState=nvidia
 omarchy agent look plugin ~/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor --set previewState=pressure
+omarchy agent look plugin ~/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor --set previewState=remote
 ```
 
 ---
@@ -262,11 +269,16 @@ Repository root is directly marketplace-ready (zero symlinks; `node_modules/` an
 omarchy-local-ai-monitor/
 ├── manifest.json                 # Omarchy schemaVersion: 1 plugin manifest
 ├── AiMonitorIcon.qml             # Monochrome vector toolbar icon
-├── BarWidget.qml                 # Entry point: bar button, FileView watcher, adaptive timers, PopupCard
-├── PopupContent.qml              # Overview, Models (N), and Processes (N) views + keyboard navigation
+├── BarWidget.qml                 # Entry point: bar button, FileView watcher, adaptive timers, lazy PopupPanel loader
+├── PopupPanel.qml                # Lazy-loaded Ui.KeyboardPanel wrapper for reliable keyboard focus & offscreen previews
+├── PopupContent.qml              # Overview (local & remote), Models (N), and Processes (N) views + keyboard navigation
 ├── PlainText.qml                 # Reusable Text wrapper enforcing textFormat: Text.PlainText
+├── SparklineGraph.qml            # Rolling Canvas sparkline component with explicit gap rendering
 ├── Model.js                      # Committed ES2017 .pragma library build of src/model.mts
 ├── dist/                         # Committed zero-dep Node ESM build of src/**/*.mts
+├── examples/
+│   ├── llama-router.service      # Optional user systemd unit starter template
+│   └── models.ini                # Optional llama.cpp router preset starter template
 ├── src/
 │   ├── model.mts                 # Pure TS snapshot schema, 3-tier memory math, formatting, severity, sanitization, previews
 │   ├── config.mts                # Mode-0600 config.json validation, defaults, --init-config, URL & unit validators
@@ -364,7 +376,7 @@ omarchy-local-ai-monitor/
   - Store API keys in `shell.json`, `manifest.json`, `state.json`, or repository files.
   - Ship symlinks or `node_modules/` in the installed plugin folder or git repository.
   - Wake a sleeping model or trigger inference requests during background polling.
-  - Use `sudo`, setuid helpers, or shell interpolation of untrusted data.
+  - No sudo, pkexec, or setuid helpers are ever used, and untrusted data is never interpolated into shell commands.
 
 ---
 
@@ -375,7 +387,7 @@ omarchy-local-ai-monitor/
 3. `pnpm dev:install` installs a zero-symlink clean copy at `~/.config/omarchy/plugins/io.github.majjhima.local-ai-monitor/`, passes `omarchy plugin validate`, and registers via `omarchy-shell shell rescanPlugins`.
 4. `omarchy agent look plugin` and `pnpm preview` render clean, theme-faithful bar and popup states with zero QML runtime errors and zero live host/network access.
 5. Accurately reports AMD APU VRAM + GTT, discrete NVIDIA VRAM, `RssAnon` AI RAM, child-PID rollups, stray AI processes, and `llama.cpp` router/standalone model & throughput telemetry across all reference hardware profiles.
-6. Keyboard navigation, right-click quick-unload, cached per-`(model, ctx)` speeds, adaptive polling, and systemd-aware unload/stop all function reliably without resetting idle sleep timers.
+6. Keyboard navigation (`Tab` endpoints, `←`/`→` tabs, `↑`/`↓`/`j`/`k` models), favorites, cached per-`(model, ctx)` speeds, adaptive polling, remote endpoint overview, and systemd-aware unload/stop all function reliably without resetting idle sleep timers.
 
 ---
 
@@ -385,4 +397,4 @@ omarchy-local-ai-monitor/
 - `models.ini` / `presets.ini` editor or launch-flag builder.
 - Sandbox / chat CLI inside the popup.
 - Native Ollama / vLLM / TGI HTTP API providers (the provider interface and generic stray GPU-process visibility ship in V1; additional engine adapters are planned for V2).
-- Privileged root / `sudo` system-service management.
+- Root or privileged system-service management (no sudo or pkexec is required).
