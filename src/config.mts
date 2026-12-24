@@ -6,7 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -331,13 +331,36 @@ function parseConfigJson(
   };
 }
 
+function currentUid(): number | null {
+  if (typeof process.geteuid === "function") return process.geteuid();
+  if (typeof process.getuid === "function") return process.getuid();
+  return null;
+}
+
+function readBoundedFd(
+  fd: number,
+  maxBytes: number,
+): { ok: true; text: string } | { ok: false; error: string } {
+  const buf = Buffer.alloc(maxBytes + 1);
+  let total = 0;
+  while (total < buf.length) {
+    const n = readSync(fd, buf, total, buf.length - total, null);
+    if (n <= 0) break;
+    total += n;
+  }
+  if (total > maxBytes) {
+    return { ok: false, error: "config.json exceeds 64 KiB size limit" };
+  }
+  return { ok: true, text: buf.subarray(0, total).toString("utf8") };
+}
+
 function readPrivateJsonFile(filePath: string): {
   status: "missing" | "ok" | "unsafe" | "invalid";
   text?: string;
   warning?: string;
 } {
   const dir = dirname(filePath);
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const uid = currentUid();
 
   try {
     const dirStat = lstatSync(dir);
@@ -349,6 +372,12 @@ function readPrivateJsonFile(filePath: string): {
     }
     if (uid !== null && dirStat.uid !== uid) {
       return { status: "unsafe", warning: "Config directory is not owned by the current user" };
+    }
+    if ((dirStat.mode & 0o0022) !== 0) {
+      return {
+        status: "unsafe",
+        warning: "Config directory permissions are too open (must not be group/world-writable)",
+      };
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -385,8 +414,11 @@ function readPrivateJsonFile(filePath: string): {
         warning: "config.json permissions are too open; run chmod 600 on config.json",
       };
     }
-    const text = readFileSync(fd, "utf8");
-    return { status: "ok", text };
+    const readRes = readBoundedFd(fd, MAX_CONFIG_BYTES);
+    if (!readRes.ok) {
+      return { status: "unsafe", warning: readRes.error };
+    }
+    return { status: "ok", text: readRes.text };
   } finally {
     closeSync(fd);
   }
@@ -457,7 +489,19 @@ export function initConfigFile(
   path: string;
 } {
   const dir = dirname(configPath);
+  const uid = currentUid();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirStat = lstatSync(dir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new Error("Config directory must be a real directory (no symlinks)");
+  }
+  if (uid !== null && dirStat.uid !== uid) {
+    throw new Error("Config directory is not owned by the current user");
+  }
+  if ((dirStat.mode & 0o0022) !== 0) {
+    throw new Error("Config directory permissions are too open (must not be group/world-writable)");
+  }
+
   const content = `${JSON.stringify(defaultConfigFileTemplate(hostThresholds, defaultSystemdUnit), null, 2)}\n`;
   try {
     writeFileSync(configPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
@@ -466,8 +510,8 @@ export function initConfigFile(
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
   }
 
-  // File exists: safely verify regular file & ownership, and tighten mode if needed.
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  // File exists: safely verify regular file & ownership, reject writable/special modes,
+  // and tighten owned read-open modes (e.g. 0644 -> 0600, 0444 -> 0400).
   const fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
@@ -477,8 +521,14 @@ export function initConfigFile(
     if (uid !== null && st.uid !== uid) {
       throw new Error("Existing config.json is not owned by the current user");
     }
-    if ((st.mode & 0o7077) !== 0) {
-      fchmodSync(fd, 0o600);
+    if ((st.mode & 0o7022) !== 0) {
+      throw new Error(
+        "Existing config.json has unsafe writable or special permissions; inspect and chmod 600 manually",
+      );
+    }
+    if ((st.mode & 0o0055) !== 0) {
+      const targetMode = st.mode & 0o0600 || 0o0600;
+      fchmodSync(fd, targetMode);
       return { created: false, repaired: true, path: configPath };
     }
     return { created: false, repaired: false, path: configPath };

@@ -188,9 +188,60 @@ describe("config.json fail-closed security and init", () => {
     const res = loadPluginConfig(linkPath);
     expect(res.warning.toLowerCase()).toContain("symlink");
   });
+
+  it("rejects group/world-writable config directories and writable config files without repairing them", () => {
+    const dir = makeTempDir();
+    const cfgPath = join(dir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        endpoints: [
+          {
+            id: "remote",
+            base_url: "https://gpu.example.test:9931",
+            api_key: "sk-test-secret-5678",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+
+    // Group/world-writable directory fails closed without reading secrets
+    chmodSync(dir, 0o775);
+    const badDirRes = loadPluginConfig(cfgPath);
+    expect(badDirRes.warning).toContain("group/world-writable");
+    expect(badDirRes.secrets).toEqual([]);
+    expect(() => initConfigFile(cfgPath)).toThrow(/group\/world-writable/);
+    chmodSync(dir, 0o700);
+
+    // Existing group/world-writable config.json is rejected rather than silently repaired
+    chmodSync(cfgPath, 0o666);
+    const badFileRes = loadPluginConfig(cfgPath);
+    expect(badFileRes.warning).toContain("chmod 600");
+    expect(badFileRes.secrets).toEqual([]);
+    expect(() => initConfigFile(cfgPath)).toThrow(/unsafe writable or special permissions/);
+    expect(statSync(cfgPath).mode & 0o777).toBe(0o666);
+
+    // Owned read-only open file (0444) is safely tightened to 0400 without adding write bits
+    const roPath = join(dir, "readonly.json");
+    writeFileSync(roPath, "{}", { mode: 0o444 });
+    chmodSync(roPath, 0o444);
+    const roRepair = initConfigFile(roPath);
+    expect(roRepair.repaired).toBe(true);
+    expect(statSync(roPath).mode & 0o777).toBe(0o400);
+  });
 });
 
 describe("state.json speed cache persistence", () => {
+  it("ignores overly open state.json fail-closed", () => {
+    const dir = makeTempDir();
+    const statePath = join(dir, "state.json");
+    const state = emptyState();
+    state.favoriteModels.push("local::model-a");
+    saveLocalState(state, statePath);
+    chmodSync(statePath, 0o644);
+    expect(loadLocalState(statePath).favoriteModels).toEqual([]);
+  });
   it("tracks per-(endpoint, model, ctx) rolling min/avg/max speeds and persists atomically", () => {
     const dir = makeTempDir();
     const statePath = join(dir, "state.json");

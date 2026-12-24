@@ -222,6 +222,7 @@ Ui.BarWidget {
   function openLogs() {
     const ep = root.activeEndpoint
     if (!ep || !ep.isLocal || ep.systemdUnit === "" || ep.systemdUnitInstalled !== true) return
+    if (ep.systemdUnit.startsWith("-") || ep.systemdUnit.includes("..")) return
     if (!/^[A-Za-z0-9@._:-]+\.service$/.test(ep.systemdUnit)) return
     const scopeFlag = ep.systemdScope === "user" ? "--user " : ""
     root.launchInTerminal(

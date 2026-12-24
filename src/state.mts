@@ -2,9 +2,10 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -83,8 +84,41 @@ export function metricBaselineKey(endpointId: string, modelId: string): string {
   return `${endpointId}::${modelId}`;
 }
 
+function currentUid(): number | null {
+  if (typeof process.geteuid === "function") return process.geteuid();
+  if (typeof process.getuid === "function") return process.getuid();
+  return null;
+}
+
+function isSafePrivateDir(dir: string, uid: number | null): boolean {
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (uid !== null && st.uid !== uid) return false;
+    if ((st.mode & 0o0022) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readBoundedFd(fd: number, maxBytes: number): string | null {
+  const buf = Buffer.alloc(maxBytes + 1);
+  let total = 0;
+  while (total < buf.length) {
+    const n = readSync(fd, buf, total, buf.length - total, null);
+    if (n <= 0) break;
+    total += n;
+  }
+  if (total > maxBytes) return null;
+  return buf.subarray(0, total).toString("utf8");
+}
+
 export function loadLocalState(statePath = getDefaultStatePath()): LocalStateFile {
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const uid = currentUid();
+  if (!isSafePrivateDir(dirname(statePath), uid)) {
+    return emptyState();
+  }
   let fd: number;
   try {
     fd = openSync(statePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -95,7 +129,10 @@ export function loadLocalState(statePath = getDefaultStatePath()): LocalStateFil
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_STATE_BYTES) return emptyState();
     if (uid !== null && st.uid !== uid) return emptyState();
-    const raw = JSON.parse(readFileSync(fd, "utf8")) as Partial<LocalStateFile>;
+    if ((st.mode & 0o7077) !== 0) return emptyState();
+    const text = readBoundedFd(fd, MAX_STATE_BYTES);
+    if (text === null) return emptyState();
+    const raw = JSON.parse(text) as Partial<LocalStateFile>;
     if (!raw || typeof raw !== "object" || raw.version !== 1) return emptyState();
     return {
       version: 1,
@@ -355,10 +392,18 @@ export function saveLocalState(state: LocalStateFile, statePath = getDefaultStat
     metricBaselines: pruneMap(state.metricBaselines, MAX_BASELINE_ENTRIES),
   };
   const dir = dirname(statePath);
+  const uid = currentUid();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!isSafePrivateDir(dir, uid)) {
+    throw new Error("State directory is not a private user-owned directory");
+  }
   const tmpPath = join(dir, `.state-${process.pid}-${Date.now()}.tmp`);
   try {
-    writeFileSync(tmpPath, `${JSON.stringify(pruned)}\n`, { encoding: "utf8", mode: 0o600 });
+    writeFileSync(tmpPath, `${JSON.stringify(pruned)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
     renameSync(tmpPath, statePath);
   } catch (err) {
     try {
