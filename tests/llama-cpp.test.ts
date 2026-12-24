@@ -9,6 +9,7 @@ import {
   llamaCppProvider,
   parseLlamaMetricsText,
   parseLlamaModelsResponse,
+  parseLlamaPropsResponse,
   parseLlamaSlotsResponse,
 } from "../src/providers/llama-cpp.mjs";
 import { emptyState } from "../src/state.mjs";
@@ -89,11 +90,15 @@ describe("llama.cpp parsers (router & standalone)", () => {
       "llamacpp:requests_deferred 0",
       "llamacpp:n_tokens_max 27992",
       "llamacpp:kv_preemptions_total 0",
+      "llamacpp:kv_cache_usage_ratio 0.42",
+      "llamacpp:kv_cache_tokens 32768",
     ].join("\n");
 
     const parsed = parseLlamaMetricsText(promText);
     expect(parsed.requestsProcessing).toBe(1);
     expect(parsed.nTokensMax).toBe(27992);
+    expect(parsed.kvCacheUsageRatio).toBeCloseTo(0.42, 4);
+    expect(parsed.kvCacheTokens).toBe(32768);
 
     const prev = {
       promptTokens: 25410,
@@ -107,6 +112,23 @@ describe("llama.cpp parsers (router & standalone)", () => {
     expect(res.metrics.genTokPerSec).toBe(25);
     expect(res.metrics.promptTokPerSec).toBe(200);
     expect(res.sampledGenTokPerSec).toBe(25);
+    expect(res.metrics.promptTokensTotal).toBe(26410);
+    expect(res.metrics.tokensPredictedTotal).toBe(4324);
+    expect(res.metrics.kvCacheUsageRatio).toBeCloseTo(0.42, 4);
+    expect(res.metrics.kvCacheTokens).toBe(32768);
+  });
+
+  it("parses /props build info, slot count, and default context size", () => {
+    const props = parseLlamaPropsResponse({
+      build_info: "b5412-a1b2c3d",
+      total_slots: 4,
+      default_generation_settings: { n_ctx: 65536 },
+    });
+    expect(props).toEqual({
+      buildInfo: "b5412-a1b2c3d",
+      totalSlots: 4,
+      defaultCtx: 65536,
+    });
   });
 
   it("parses /slots context fullness cleanly", () => {
@@ -149,11 +171,60 @@ describe("llama.cpp provider probing, sleep safety, and swap ordering", () => {
       state: emptyState(),
       secrets: [],
       systemdState: "active",
+      systemdUnitInstalled: true,
       request: mockReq,
     });
 
     expect(snap.lifecycle).toBe("sleeping");
+    expect(snap.systemdUnitInstalled).toBe(true);
     expect(calls).toEqual(["GET http://127.0.0.1:9931/v1/models"]);
+  });
+
+  it("queries /props when loaded, records latencyMs, and marks 501 /metrics or /slots unavailable", async () => {
+    const ep = defaultPluginConfig().endpoints[0];
+    expect(ep).toBeDefined();
+    if (!ep) return;
+
+    const mockReq: HttpRequester = async (opts) => {
+      if (opts.url.includes("/v1/models")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [{ id: "active-model", status: { value: "loaded" } }],
+          }),
+        };
+      }
+      if (opts.url.includes("/props")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            build_info: "b6001-deadbeef",
+            total_slots: 2,
+            default_generation_settings: { n_ctx: 32768 },
+          }),
+        };
+      }
+      return { status: 501, body: JSON.stringify({ error: { message: "disabled" } }) };
+    };
+
+    const snap = await llamaCppProvider.probe(ep, {
+      pollTier: "fast",
+      nowMs: 5000,
+      state: emptyState(),
+      secrets: [],
+      systemdState: "",
+      systemdUnitInstalled: false,
+      request: mockReq,
+    });
+
+    expect(snap.reachable).toBe(true);
+    expect(snap.latencyMs).not.toBeNull();
+    expect(snap.buildInfo).toBe("b6001-deadbeef");
+    expect(snap.totalSlots).toBe(2);
+    expect(snap.models[0]?.ctxSize).toBe(32768);
+    expect(snap.metricsAvailable).toBe(false);
+    expect(snap.slotsAvailable).toBe(false);
+    expect(snap.systemdUnitInstalled).toBe(false);
   });
 
   it("unloads currently loaded model, waits until unloaded, then loads target model cleanly", async () => {

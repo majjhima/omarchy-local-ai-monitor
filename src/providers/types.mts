@@ -9,6 +9,7 @@ export interface ProbeContext {
   state: LocalStateFile;
   secrets: readonly string[];
   systemdState: string;
+  systemdUnitInstalled: boolean;
   request: HttpRequester;
 }
 

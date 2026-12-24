@@ -11,7 +11,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { HistorySample, MemoryObservation, SpeedStats } from "./model.mjs";
+import type {
+  EndpointHistorySample,
+  HistorySample,
+  MemoryObservation,
+  SpeedStats,
+} from "./model.mjs";
 
 export interface CpuCounterSample {
   total: number;
@@ -34,6 +39,7 @@ export interface LocalStateFile {
   memoryCache: Record<string, MemoryObservation>;
   favoriteModels: string[];
   history: HistorySample[];
+  endpointHistory: Record<string, EndpointHistorySample[]>;
   metricBaselines: Record<string, MetricCounterBaseline>;
 }
 
@@ -42,6 +48,7 @@ const MAX_SPEED_ENTRIES = 200;
 const MAX_MEMORY_ENTRIES = 200;
 const MAX_BASELINE_ENTRIES = 64;
 const MAX_FAVORITE_ENTRIES = 100;
+const MAX_ENDPOINT_HISTORY_KEYS = 16;
 const MAX_HISTORY_SAMPLES = 90;
 const MIN_HISTORY_INTERVAL_MS = 1500;
 
@@ -59,6 +66,7 @@ export function emptyState(): LocalStateFile {
     memoryCache: {},
     favoriteModels: [],
     history: [],
+    endpointHistory: {},
     metricBaselines: {},
   };
 }
@@ -118,6 +126,7 @@ export function loadLocalState(statePath = getDefaultStatePath()): LocalStateFil
             )
             .slice(-MAX_HISTORY_SAMPLES)
         : [],
+      endpointHistory: normalizeEndpointHistoryMap(raw.endpointHistory),
       metricBaselines:
         raw.metricBaselines &&
         typeof raw.metricBaselines === "object" &&
@@ -190,6 +199,68 @@ export function appendHistorySample(state: LocalStateFile, sample: HistorySample
   if (state.history.length > MAX_HISTORY_SAMPLES) {
     state.history.splice(0, state.history.length - MAX_HISTORY_SAMPLES);
   }
+}
+
+export function appendEndpointHistorySample(
+  state: LocalStateFile,
+  endpointId: string,
+  sample: EndpointHistorySample,
+): void {
+  const id = endpointId.trim();
+  if (!id) return;
+  let list = state.endpointHistory[id];
+  if (!Array.isArray(list)) {
+    list = [];
+    state.endpointHistory[id] = list;
+  }
+  const last = list[list.length - 1];
+  if (last && sample.tsMs - last.tsMs < MIN_HISTORY_INTERVAL_MS) {
+    list[list.length - 1] = sample;
+    return;
+  }
+  list.push(sample);
+  if (list.length > MAX_HISTORY_SAMPLES) {
+    list.splice(0, list.length - MAX_HISTORY_SAMPLES);
+  }
+}
+
+function normalizeEndpointHistoryMap(raw: unknown): Record<string, EndpointHistorySample[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, EndpointHistorySample[]> = {};
+  for (const [id, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id || !Array.isArray(list)) continue;
+    out[id] = list
+      .filter(
+        (h): h is EndpointHistorySample =>
+          Boolean(h) && typeof h === "object" && typeof h.tsMs === "number" && h.tsMs > 0,
+      )
+      .slice(-MAX_HISTORY_SAMPLES);
+  }
+  return out;
+}
+
+function pruneEndpointHistory(
+  map: Record<string, EndpointHistorySample[]>,
+): Record<string, EndpointHistorySample[]> {
+  const entries = Object.entries(map).map(
+    ([id, list]) => [id, list.slice(-MAX_HISTORY_SAMPLES)] as const,
+  );
+  if (entries.length <= MAX_ENDPOINT_HISTORY_KEYS) {
+    const out: Record<string, EndpointHistorySample[]> = {};
+    for (const [id, list] of entries) out[id] = list;
+    return out;
+  }
+  entries.sort((a, b) => {
+    const ta = a[1][a[1].length - 1]?.tsMs ?? 0;
+    const tb = b[1][b[1].length - 1]?.tsMs ?? 0;
+    return tb - ta;
+  });
+  const out: Record<string, EndpointHistorySample[]> = {};
+  for (let i = 0; i < MAX_ENDPOINT_HISTORY_KEYS; i += 1) {
+    const entry = entries[i];
+    if (entry) out[entry[0]] = entry[1];
+  }
+  return out;
 }
 
 export function updateSpeedCache(
@@ -280,6 +351,7 @@ export function saveLocalState(state: LocalStateFile, statePath = getDefaultStat
     memoryCache: pruneMap(state.memoryCache, MAX_MEMORY_ENTRIES),
     favoriteModels: state.favoriteModels.slice(0, MAX_FAVORITE_ENTRIES),
     history: state.history.slice(-MAX_HISTORY_SAMPLES),
+    endpointHistory: pruneEndpointHistory(state.endpointHistory),
     metricBaselines: pruneMap(state.metricBaselines, MAX_BASELINE_ENTRIES),
   };
   const dir = dirname(statePath);

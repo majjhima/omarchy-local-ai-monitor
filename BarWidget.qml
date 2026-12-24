@@ -15,6 +15,7 @@ Ui.BarWidget {
     id: translations
     directory: Qt.resolvedUrl("i18n")
   }
+  readonly property alias translations: translations
 
   // Preview overrides for `omarchy agent look plugin --set ...` and scripts/preview.sh
   property string previewState: ""
@@ -92,9 +93,23 @@ Ui.BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  function ensurePanelLoaded() {
+    if (!panelLoader.item) {
+      panelLoader.setSource(Qt.resolvedUrl("PopupPanel.qml"), { widget: root })
+    }
+  }
+
   function open() {
     if (root.sessionLocked) return
-    root.popupOpen = true
+    const firstLoad = !panelLoader.item
+    root.ensurePanelLoaded()
+    if (firstLoad) {
+      Qt.callLater(function() {
+        if (!root.sessionLocked) root.popupOpen = true
+      })
+    } else {
+      root.popupOpen = true
+    }
   }
 
   function close() {
@@ -108,6 +123,7 @@ Ui.BarWidget {
   }
 
   function selectTab(tabId) {
+    if (tabId === "processes" && root.activeEndpoint && !root.activeEndpoint.isLocal) return
     if (tabId === "overview" || tabId === "models" || tabId === "processes") {
       root.activeTab = tabId
     }
@@ -116,6 +132,9 @@ Ui.BarWidget {
   function selectEndpoint(endpointId) {
     root.selectedEndpointId = String(endpointId || "")
     root.selectedModelIndex = 0
+    if (root.activeEndpoint && !root.activeEndpoint.isLocal && root.activeTab === "processes") {
+      root.activeTab = "overview"
+    }
   }
 
   function setNotice(msg, isErr) {
@@ -178,7 +197,7 @@ Ui.BarWidget {
 
   function serviceOp(op) {
     const ep = root.activeEndpoint
-    if (!ep || !ep.isLocal || ep.systemdUnit === "") return
+    if (!ep || !ep.isLocal || ep.systemdUnit === "" || ep.systemdUnitInstalled !== true) return
     root.runAction(["--action=service", "--endpoint=" + ep.id, "--op=" + op])
   }
 
@@ -202,7 +221,7 @@ Ui.BarWidget {
 
   function openLogs() {
     const ep = root.activeEndpoint
-    if (!ep || !ep.isLocal || ep.systemdUnit === "") return
+    if (!ep || !ep.isLocal || ep.systemdUnit === "" || ep.systemdUnitInstalled !== true) return
     if (!/^[A-Za-z0-9@._:-]+\.service$/.test(ep.systemdUnit)) return
     const scopeFlag = ep.systemdScope === "user" ? "--user " : ""
     root.launchInTerminal(
@@ -257,6 +276,12 @@ Ui.BarWidget {
     root.refresh()
   }
 
+  onActiveEndpointChanged: {
+    if (root.activeEndpoint && !root.activeEndpoint.isLocal && root.activeTab === "processes") {
+      root.activeTab = "overview"
+    }
+  }
+
   onSessionLockedChanged: {
     if (root.sessionLocked && root.popupOpen) root.popupOpen = false
   }
@@ -279,9 +304,16 @@ Ui.BarWidget {
     }
   }
 
+  onPreviewOpenChanged: {
+    if (root.previewOpen) root.ensurePanelLoaded()
+  }
+
   Component.onCompleted: {
     if (root.previewTab !== "") {
       root.activeTab = root.previewTab
+    }
+    if (root.previewOpen) {
+      root.ensurePanelLoaded()
     }
     if (root.previewState === "" && root.barActive) {
       root.refresh()
@@ -442,50 +474,9 @@ Ui.BarWidget {
     }
   }
 
-  // ---------------------------------------------------------------- popup card
+  // ---------------------------------------------------------------- popup card (lazy-loaded)
 
-  Ui.PopupCard {
-    id: popup
-    anchorItem: root
-    bar: root.bar
-    owner: root
-    open: root.opened
-    contentWidth: popup.fittedContentWidth(Commons.Style.space(480))
-    contentHeight: popup.fittedContentHeight(Math.min(contentCol.implicitHeight, Commons.Style.space(780)))
-
-    PopupContent {
-      id: contentCol
-      width: parent.width
-      focus: root.opened
-      strings: translations
-      snapshot: root.snapshot
-      activeEndpoint: root.activeEndpoint
-      primaryModel: root.primaryModel
-      gpuBreakdown: root.gpuBreakdown
-      ramBreakdown: root.ramBreakdown
-      slotFill: root.slotFill
-      pressure: root.pressure
-      severity: root.severity
-      refreshing: root.refreshing
-      busyAction: root.busyAction
-      activeTab: root.activeTab
-      selectedModelIndex: root.selectedModelIndex
-      actionNotice: root.actionNotice
-      actionNoticeIsError: root.actionNoticeIsError
-      pollIntervalSec: root.pollIntervalSec
-
-      onTabSelected: function(tabId) { root.selectTab(tabId) }
-      onEndpointSelected: function(epId) { root.selectEndpoint(epId) }
-      onModelIndexSelected: function(idx) { root.selectedModelIndex = idx }
-      onRefreshRequested: root.refresh()
-      onOpenConfigRequested: root.openConfigInEditor()
-      onLoadModelRequested: function(modelId) { root.loadModel(modelId) }
-      onUnloadModelRequested: function(modelId) { root.unloadModel(modelId) }
-      onToggleFavoriteRequested: function(modelId) { root.toggleFavorite(modelId) }
-      onServiceOpRequested: function(op) { root.serviceOp(op) }
-      onOpenLogsRequested: root.openLogs()
-      onOpenToolRequested: function(toolName) { root.openTool(toolName) }
-      onCloseRequested: root.close()
-    }
+  Loader {
+    id: panelLoader
   }
 }

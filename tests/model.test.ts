@@ -14,13 +14,18 @@ import {
   formatBytes,
   formatCompactBytes,
   formatContext,
+  formatEndpointHost,
   formatModelMemoryLabel,
+  formatParamsCount,
+  formatTokenCount,
   formatTokPerSec,
+  isHttpsEndpoint,
   normalizeSnapshot,
   recommendedThresholdsForHost,
   sanitizePlainText,
   shortenModelName,
   sortModelsForDisplay,
+  summarizeEndpointModels,
 } from "../src/model.mjs";
 
 const GIB = 1024 * 1024 * 1024;
@@ -91,12 +96,23 @@ describe("pressure, severity, and adaptive polling", () => {
     const pressure = evaluatePressure(pressureSnap);
     expect(pressure.level).toBe("warn");
     expect(pressure.gpuWarn).toBe(true);
+    expect(pressure.gpuUrgent).toBe(false);
+    expect(pressure.gpuAvailableGib).toBeCloseTo(11.7, 0);
     expect(pressure.ramWarn).toBe(true);
     expect(evaluateSeverity(pressureSnap)).toBe("warn");
 
-    pressureSnap.system.memAvailableBytes = Math.round(2.0 * GIB);
-    expect(evaluatePressure(pressureSnap).level).toBe("urgent");
+    pressureSnap.gpu.gttUsedBytes = Math.round(170.0 * GIB);
+    pressureSnap.gpu.poolUsedBytes = pressureSnap.gpu.vramUsedBytes + pressureSnap.gpu.gttUsedBytes;
+    const gpuUrgentP = evaluatePressure(pressureSnap);
+    expect(gpuUrgentP.gpuUrgent).toBe(true);
+    expect(gpuUrgentP.level).toBe("urgent");
     expect(evaluateSeverity(pressureSnap)).toBe("urgent");
+
+    const ramUrgentSnap = buildPreviewSnapshot("pressure");
+    ramUrgentSnap.system.memAvailableBytes = Math.round(2.0 * GIB);
+    expect(evaluatePressure(ramUrgentSnap).ramUrgent).toBe(true);
+    expect(evaluatePressure(ramUrgentSnap).level).toBe("urgent");
+    expect(evaluateSeverity(ramUrgentSnap)).toBe("urgent");
 
     // Regression: configured urgent_ram_available_gib above 10% of total RAM must be honored directly
     const highThresholdSnap = buildPreviewSnapshot("generating");
@@ -112,24 +128,24 @@ describe("pressure, severity, and adaptive polling", () => {
   it("computes dynamic host-aware threshold defaults across APU, discrete NVIDIA, and CPU hosts", () => {
     const largeApu = buildPreviewSnapshot("generating");
     expect(recommendedThresholdsForHost(largeApu.gpu, 188 * GIB)).toEqual({
-      warnGpuPercent: 90,
-      urgentGpuPercent: 96,
+      warnGpuAvailableGib: 16,
+      urgentGpuAvailableGib: 8,
       warnRamAvailableGib: 16,
       urgentRamAvailableGib: 8,
     });
 
     const midApu = buildPreviewSnapshot("idle");
     expect(recommendedThresholdsForHost(midApu.gpu, 54.6 * GIB)).toEqual({
-      warnGpuPercent: 85,
-      urgentGpuPercent: 94,
+      warnGpuAvailableGib: 8,
+      urgentGpuAvailableGib: 4,
       warnRamAvailableGib: 10,
       urgentRamAvailableGib: 5,
     });
 
     const nvidia = buildPreviewSnapshot("nvidia");
     expect(recommendedThresholdsForHost(nvidia.gpu, 31.2 * GIB)).toEqual({
-      warnGpuPercent: 88,
-      urgentGpuPercent: 95,
+      warnGpuAvailableGib: 1,
+      urgentGpuAvailableGib: 0.5,
       warnRamAvailableGib: 8,
       urgentRamAvailableGib: 4,
     });
@@ -214,5 +230,118 @@ describe("formatting, sorting, and UI safety", () => {
     expect(computeMaxSlotFill(buildPreviewSnapshot("generating").endpoints[0] ?? null).nCtx).toBe(
       262144,
     );
+  });
+
+  it("isolates remote endpoints from local GPU/RAM bar, tooltip, severity, and poll logic", () => {
+    const snap = buildPreviewSnapshot("remote");
+    // Simulate high local GPU/RAM pressure — must NOT leak onto an active remote endpoint
+    snap.gpu.poolUsedBytes = snap.gpu.poolTotalBytes;
+    snap.system.memAvailableBytes = Math.round(1.0 * GIB);
+    snap.system.memUsedBytes = snap.system.memTotalBytes - snap.system.memAvailableBytes;
+
+    expect(evaluateSeverity(snap, "workstation")).toBe("active");
+    expect(formatBarLabel(snap, { selectedEndpointId: "workstation" })).toBe("34.8 t/s");
+    expect(
+      formatBarLabel(snap, {
+        selectedEndpointId: "workstation",
+        showBarModel: true,
+        showBarContext: true,
+      }),
+    ).toBe("34.8 t/s · Coder MoE 235B… · 34%");
+
+    const tip = buildTooltipText(snap, { selectedEndpointId: "workstation" });
+    expect(tip).toContain("Host: gpu-host.example.test:9931");
+    expect(tip).toContain("Latency: 14 ms");
+    expect(tip).not.toContain("GPU Pool:");
+    expect(tip).not.toContain("RAM:");
+
+    const remoteEp = snap.endpoints[0];
+    expect(remoteEp).toBeDefined();
+    if (!remoteEp) return;
+    remoteEp.lifecycle = "ready";
+    snap.processes = [
+      {
+        pid: 99,
+        name: "whisper-server",
+        kind: "audio",
+        endpointId: "",
+        isStray: true,
+        childCount: 0,
+        childPids: [],
+        vramBytes: 2 * GIB,
+        gttBytes: 0,
+        gpuBytes: 2 * GIB,
+        rssAnonBytes: 512 * MIB,
+        vmRssBytes: 1 * GIB,
+        command: "whisper-server",
+      },
+    ];
+    expect(computePollTier(snap, false, "workstation")).toBe("active");
+    remoteEp.lifecycle = "idle";
+    expect(computePollTier(snap, false, "workstation")).toBe("idle");
+    expect(computeRecommendedPollSec(snap, false, "workstation")).toBe(30);
+  });
+
+  it("formats remote helpers and normalizes systemdUnitInstalled fallback cleanly", () => {
+    expect(formatEndpointHost("https://gpu-host.example.test:9931/v1")).toBe(
+      "gpu-host.example.test:9931",
+    );
+    expect(isHttpsEndpoint("https://gpu-host.example.test:9931")).toBe(true);
+    expect(isHttpsEndpoint("http://192.0.2.10:9931")).toBe(false);
+    expect(formatTokenCount(48200)).toBe("48.2K");
+    expect(formatTokenCount(1250000)).toBe("1.3M");
+    expect(formatParamsCount(235_000_000_000)).toBe("235B");
+    expect(formatParamsCount(560_000_000)).toBe("560M");
+    expect(summarizeEndpointModels(buildPreviewSnapshot("remote").endpoints[0] ?? null)).toEqual({
+      total: 2,
+      loaded: 1,
+      loading: 0,
+      sleeping: 0,
+      unloaded: 1,
+      failed: 0,
+    });
+
+    const explicitFalse = normalizeSnapshot({
+      ok: true,
+      fetchedAtMs: 1000,
+      endpoints: [
+        {
+          id: "local",
+          isLocal: true,
+          systemdUnit: "llama-router.service",
+          systemdState: "inactive",
+          systemdUnitInstalled: false,
+        },
+      ],
+    });
+    expect(explicitFalse.endpoints[0]?.systemdUnitInstalled).toBe(false);
+
+    const legacyNotFound = normalizeSnapshot({
+      ok: true,
+      fetchedAtMs: 1000,
+      endpoints: [
+        {
+          id: "local",
+          isLocal: true,
+          systemdUnit: "llama-router.service",
+          systemdState: "not-found",
+        },
+      ],
+    });
+    expect(legacyNotFound.endpoints[0]?.systemdUnitInstalled).toBe(false);
+
+    const legacyLoaded = normalizeSnapshot({
+      ok: true,
+      fetchedAtMs: 1000,
+      endpoints: [
+        {
+          id: "local",
+          isLocal: true,
+          systemdUnit: "llama-router.service",
+          systemdState: "inactive",
+        },
+      ],
+    });
+    expect(legacyLoaded.endpoints[0]?.systemdUnitInstalled).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 import { pathToFileURL } from "node:url";
-import { executeEndpointAction, getProvider, readSystemdUnitState } from "./actions.mjs";
+import { executeEndpointAction, getProvider, readSystemdUnitInfo } from "./actions.mjs";
 import { initConfigFile, loadPluginConfig } from "./config.mjs";
 import { readAmdGpuSysfs } from "./hardware/amdgpu.mjs";
 import { readNvidiaGpu } from "./hardware/nvidia.mjs";
@@ -10,8 +10,10 @@ import {
   scanLocalProcProcesses,
 } from "./hardware/system.mjs";
 import {
+  computeMaxSlotFill,
   type EndpointSnapshot,
   emptyGpuTelemetry,
+  emptyMetrics,
   type GpuTelemetry,
   type MonitorSnapshot,
   normalizeSnapshot,
@@ -21,6 +23,7 @@ import {
 } from "./model.mjs";
 import { httpRequest } from "./providers/http.mjs";
 import {
+  appendEndpointHistorySample,
   appendHistorySample,
   loadLocalState,
   saveLocalState,
@@ -28,6 +31,12 @@ import {
   toggleFavoriteModel,
   updateMemoryCache,
 } from "./state.mjs";
+
+function detectDefaultSystemdUnit(): string {
+  return readSystemdUnitInfo("llama-router.service", "user").installed
+    ? "llama-router.service"
+    : "";
+}
 
 export interface CliArgs {
   initConfig: boolean;
@@ -69,7 +78,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
 
 export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapshot> {
   const nowMs = Date.now();
-  const loadedCfg = loadPluginConfig();
+  const loadedCfg = loadPluginConfig(undefined, {
+    resolveDefaultSystemdUnit: detectDefaultSystemdUnit,
+  });
   const cfg = loadedCfg.config;
   const state = loadLocalState();
 
@@ -110,14 +121,21 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
 
   // Apply host-aware default thresholds for any field not explicitly configured in config.json
   const hostDefaults = recommendedThresholdsForHost(gpu, vitals.system.memTotalBytes);
+  const gpuTotalGib = gpu.poolTotalBytes > 0 ? gpu.poolTotalBytes / (1024 * 1024 * 1024) : 0;
+  const legacyPercentToFreeGib = (pct: number): number =>
+    Math.max(0.25, Math.round(((100 - pct) / 100) * gpuTotalGib * 2) / 2);
   const effectivePublicConfig = {
     ...cfg.publicConfig,
-    warnGpuPercent: loadedCfg.explicitThresholds.has("warn_gpu_percent")
-      ? cfg.publicConfig.warnGpuPercent
-      : hostDefaults.warnGpuPercent,
-    urgentGpuPercent: loadedCfg.explicitThresholds.has("urgent_gpu_percent")
-      ? cfg.publicConfig.urgentGpuPercent
-      : hostDefaults.urgentGpuPercent,
+    warnGpuAvailableGib: loadedCfg.explicitThresholds.has("warn_gpu_available_gib")
+      ? cfg.publicConfig.warnGpuAvailableGib
+      : loadedCfg.legacyGpuPercentThresholds.warn !== undefined && gpuTotalGib > 0
+        ? legacyPercentToFreeGib(loadedCfg.legacyGpuPercentThresholds.warn)
+        : hostDefaults.warnGpuAvailableGib,
+    urgentGpuAvailableGib: loadedCfg.explicitThresholds.has("urgent_gpu_available_gib")
+      ? cfg.publicConfig.urgentGpuAvailableGib
+      : loadedCfg.legacyGpuPercentThresholds.urgent !== undefined && gpuTotalGib > 0
+        ? legacyPercentToFreeGib(loadedCfg.legacyGpuPercentThresholds.urgent)
+        : hostDefaults.urgentGpuAvailableGib,
     warnRamAvailableGib: loadedCfg.explicitThresholds.has("warn_ram_available_gib")
       ? cfg.publicConfig.warnRamAvailableGib
       : hostDefaults.warnRamAvailableGib,
@@ -129,8 +147,10 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
   // 4. Probe all configured inference endpoints concurrently
   const endpointPromises = cfg.endpoints.map(async (ep): Promise<EndpointSnapshot> => {
     const provider = getProvider(ep.kind);
-    const systemdState =
-      ep.isLocal && ep.systemdUnit ? readSystemdUnitState(ep.systemdUnit, ep.systemdScope) : "";
+    const unitInfo =
+      ep.isLocal && ep.systemdUnit
+        ? readSystemdUnitInfo(ep.systemdUnit, ep.systemdScope)
+        : { installed: false, activeState: "" };
     if (!provider) {
       return {
         id: ep.id,
@@ -144,21 +164,18 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
         activeModelId: "",
         models: [],
         slots: [],
-        metrics: {
-          promptTokPerSec: null,
-          genTokPerSec: null,
-          minGenTokPerSec: null,
-          avgGenTokPerSec: null,
-          maxGenTokPerSec: null,
-          requestsProcessing: 0,
-          requestsDeferred: 0,
-          nTokensMax: 0,
-          kvPreemptions: 0,
-        },
+        metrics: emptyMetrics(),
         systemdUnit: ep.systemdUnit,
         systemdScope: ep.systemdScope,
-        systemdState,
+        systemdState: unitInfo.activeState,
+        systemdUnitInstalled: unitInfo.installed,
         unloadBeforeLoad: ep.unloadBeforeLoad,
+        latencyMs: null,
+        buildInfo: "",
+        totalSlots: 0,
+        metricsAvailable: null,
+        slotsAvailable: null,
+        history: [],
         error: `Unsupported provider: ${ep.kind}`,
       };
     }
@@ -167,7 +184,8 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
       nowMs,
       state,
       secrets: loadedCfg.secrets,
-      systemdState,
+      systemdState: unitInfo.activeState,
+      systemdUnitInstalled: unitInfo.installed,
       request: httpRequest,
     });
   });
@@ -196,8 +214,29 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
     }
   }
 
-  // 6. Append rolling history sample (with real timestamps so QML renders gaps cleanly)
-  const primaryEp = endpoints[0] ?? null;
+  // 6. Append rolling per-endpoint and local host history samples (with real timestamps so QML renders gaps cleanly)
+  for (const ep of endpoints) {
+    let epGenTokPerSec: number | null = null;
+    if (ep.reachable) {
+      if (ep.lifecycle === "generating") {
+        epGenTokPerSec = ep.metrics.genTokPerSec ?? 0;
+      } else if (ep.lifecycle === "ready") {
+        epGenTokPerSec = 0;
+      }
+    }
+    const slotFill = computeMaxSlotFill(ep);
+    const contextFillPercent =
+      ep.reachable && slotFill.nCtx > 0 ? Math.round(slotFill.fillPercent * 10) / 10 : null;
+    appendEndpointHistorySample(state, ep.id, {
+      tsMs: nowMs,
+      genTokPerSec: epGenTokPerSec,
+      contextFillPercent,
+      latencyMs: ep.latencyMs,
+    });
+    ep.history = state.endpointHistory[ep.id] ?? [];
+  }
+
+  const localEp = endpoints.find((e) => e.isLocal) ?? endpoints[0] ?? null;
   const gpuUsedPercent =
     gpu.poolTotalBytes > 0 && !gpu.suspended
       ? Math.round((gpu.poolUsedBytes / gpu.poolTotalBytes) * 1000) / 10
@@ -207,10 +246,10 @@ export async function collectSnapshot(pollTier: PollTier): Promise<MonitorSnapsh
       ? Math.round((vitals.system.memUsedBytes / vitals.system.memTotalBytes) * 1000) / 10
       : null;
   let genTokPerSec: number | null = null;
-  if (primaryEp?.reachable) {
-    if (primaryEp.lifecycle === "generating") {
-      genTokPerSec = primaryEp.metrics.genTokPerSec ?? 0;
-    } else if (primaryEp.lifecycle === "ready") {
+  if (localEp?.reachable) {
+    if (localEp.lifecycle === "generating") {
+      genTokPerSec = localEp.metrics.genTokPerSec ?? 0;
+    } else if (localEp.lifecycle === "ready") {
       genTokPerSec = 0;
     }
   }
@@ -253,13 +292,15 @@ async function main(): Promise<void> {
     const gpu = nvidiaRes?.gpu ?? amdGpu ?? emptyGpuTelemetry();
     const vitals = readSystemVitals({ prevCpuSample: null, nowMs: Date.now(), aiRssAnonBytes: 0 });
     const hostDefaults = recommendedThresholdsForHost(gpu, vitals.system.memTotalBytes);
-    const res = initConfigFile(undefined, hostDefaults);
+    const res = initConfigFile(undefined, hostDefaults, detectDefaultSystemdUnit());
     process.stdout.write(`${JSON.stringify({ ok: true, ...res })}\n`);
     return;
   }
 
   if (args.action === "toggle-favorite") {
-    const loadedCfg = loadPluginConfig();
+    const loadedCfg = loadPluginConfig(undefined, {
+      resolveDefaultSystemdUnit: detectDefaultSystemdUnit,
+    });
     const ep =
       loadedCfg.config.endpoints.find((e) => e.id === args.endpointId) ??
       loadedCfg.config.endpoints[0];
@@ -285,7 +326,9 @@ async function main(): Promise<void> {
   }
 
   if (args.action !== "") {
-    const loadedCfg = loadPluginConfig();
+    const loadedCfg = loadPluginConfig(undefined, {
+      resolveDefaultSystemdUnit: detectDefaultSystemdUnit,
+    });
     const ep =
       loadedCfg.config.endpoints.find((e) => e.id === args.endpointId) ??
       loadedCfg.config.endpoints[0];

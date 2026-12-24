@@ -50,7 +50,7 @@ export function validateEndpointUrl(rawUrl, allowInsecureHttp) {
     const normalized = `${parsed.protocol}//${parsed.host}${normalizedPath}`;
     return { ok: true, url: normalized, isLocal };
 }
-export function defaultPluginConfig() {
+export function defaultPluginConfig(defaultSystemdUnit = "") {
     return {
         endpoints: [
             {
@@ -61,7 +61,7 @@ export function defaultPluginConfig() {
                 apiKey: "",
                 allowInsecureHttp: false,
                 isLocal: true,
-                systemdUnit: "llama-router.service",
+                systemdUnit: defaultSystemdUnit,
                 systemdScope: "user",
                 unloadBeforeLoad: true,
             },
@@ -69,7 +69,7 @@ export function defaultPluginConfig() {
         publicConfig: defaultPublicConfig(),
     };
 }
-export function defaultConfigFileTemplate(hostThresholds) {
+export function defaultConfigFileTemplate(hostThresholds, defaultSystemdUnit = "") {
     return {
         endpoints: [
             {
@@ -79,7 +79,7 @@ export function defaultConfigFileTemplate(hostThresholds) {
                 base_url: "http://127.0.0.1:9931",
                 api_key: "",
                 allow_insecure_http: false,
-                systemd_unit: "llama-router.service",
+                systemd_unit: defaultSystemdUnit,
                 systemd_scope: "user",
                 unload_before_load: true,
             },
@@ -98,8 +98,8 @@ export function defaultConfigFileTemplate(hostThresholds) {
             poll_idle_sec: 30,
         },
         thresholds: {
-            warn_gpu_percent: hostThresholds?.warnGpuPercent ?? 85,
-            urgent_gpu_percent: hostThresholds?.urgentGpuPercent ?? 95,
+            warn_gpu_available_gib: hostThresholds?.warnGpuAvailableGib ?? 8,
+            urgent_gpu_available_gib: hostThresholds?.urgentGpuAvailableGib ?? 4,
             warn_ram_available_gib: hostThresholds?.warnRamAvailableGib ?? 12,
             urgent_ram_available_gib: hostThresholds?.urgentRamAvailableGib ?? 4,
             stray_gpu_min_mib: 64,
@@ -125,10 +125,10 @@ function clampNum(v, def, min, max) {
 function boolOr(v, def) {
     return typeof v === "boolean" ? v : def;
 }
-function parseConfigJson(raw) {
+function parseConfigJson(raw, resolveDefaultSystemdUnit) {
     const obj = asObj(raw);
     const warnings = [];
-    const def = defaultPluginConfig();
+    const def = defaultPluginConfig("");
     const defPub = def.publicConfig;
     const display = asObj(obj.display);
     const polling = asObj(obj.polling);
@@ -136,8 +136,8 @@ function parseConfigJson(raw) {
     const tools = asObj(obj.tools);
     const explicitThresholds = new Set();
     const thresholdKeys = [
-        "warn_gpu_percent",
-        "urgent_gpu_percent",
+        "warn_gpu_available_gib",
+        "urgent_gpu_available_gib",
         "warn_ram_available_gib",
         "urgent_ram_available_gib",
     ];
@@ -145,6 +145,17 @@ function parseConfigJson(raw) {
         if (thresholds[key] !== undefined && Number.isFinite(Number(thresholds[key]))) {
             explicitThresholds.add(key);
         }
+    }
+    const legacyGpuPercentThresholds = {};
+    if (!explicitThresholds.has("warn_gpu_available_gib") &&
+        thresholds.warn_gpu_percent !== undefined &&
+        Number.isFinite(Number(thresholds.warn_gpu_percent))) {
+        legacyGpuPercentThresholds.warn = clampNum(thresholds.warn_gpu_percent, 85, 50, 99);
+    }
+    if (!explicitThresholds.has("urgent_gpu_available_gib") &&
+        thresholds.urgent_gpu_percent !== undefined &&
+        Number.isFinite(Number(thresholds.urgent_gpu_percent))) {
+        legacyGpuPercentThresholds.urgent = clampNum(thresholds.urgent_gpu_percent, 95, 60, 100);
     }
     const publicConfig = {
         showBarSpeed: boolOr(display.show_bar_speed, defPub.showBarSpeed),
@@ -156,10 +167,10 @@ function parseConfigJson(raw) {
         pollFastSec: Math.round(clampNum(polling.poll_fast_sec, defPub.pollFastSec, 1, 30)),
         pollActiveSec: Math.round(clampNum(polling.poll_active_sec, defPub.pollActiveSec, 2, 120)),
         pollIdleSec: Math.round(clampNum(polling.poll_idle_sec, defPub.pollIdleSec, 5, 300)),
-        warnGpuPercent: Math.round(clampNum(thresholds.warn_gpu_percent, defPub.warnGpuPercent, 50, 99)),
-        urgentGpuPercent: Math.round(clampNum(thresholds.urgent_gpu_percent, defPub.urgentGpuPercent, 60, 100)),
-        warnRamAvailableGib: clampNum(thresholds.warn_ram_available_gib, defPub.warnRamAvailableGib, 0.5, 512),
-        urgentRamAvailableGib: clampNum(thresholds.urgent_ram_available_gib, defPub.urgentRamAvailableGib, 0.5, 512),
+        warnGpuAvailableGib: clampNum(thresholds.warn_gpu_available_gib, defPub.warnGpuAvailableGib, 0.25, 512),
+        urgentGpuAvailableGib: clampNum(thresholds.urgent_gpu_available_gib, defPub.urgentGpuAvailableGib, 0.25, 512),
+        warnRamAvailableGib: clampNum(thresholds.warn_ram_available_gib, defPub.warnRamAvailableGib, 0.25, 512),
+        urgentRamAvailableGib: clampNum(thresholds.urgent_ram_available_gib, defPub.urgentRamAvailableGib, 0.25, 512),
         strayGpuMinMib: Math.round(clampNum(thresholds.stray_gpu_min_mib, defPub.strayGpuMinMib, 1, 4096)),
         terminalCommand: typeof tools.terminal_command === "string" && tools.terminal_command.trim() !== ""
             ? sanitizePlainText(tools.terminal_command, 96)
@@ -215,9 +226,15 @@ function parseConfigJson(raw) {
         }
     }
     else {
-        endpoints = def.endpoints;
+        const unit = resolveDefaultSystemdUnit ? resolveDefaultSystemdUnit() : "";
+        endpoints = defaultPluginConfig(unit).endpoints;
     }
-    return { config: { endpoints, publicConfig }, warnings, explicitThresholds };
+    return {
+        config: { endpoints, publicConfig },
+        warnings,
+        explicitThresholds,
+        legacyGpuPercentThresholds,
+    };
 }
 function readPrivateJsonFile(filePath) {
     const dir = dirname(filePath);
@@ -277,24 +294,33 @@ function readPrivateJsonFile(filePath) {
         closeSync(fd);
     }
 }
-export function loadPluginConfig(configPath = getDefaultConfigPath()) {
-    const def = defaultPluginConfig();
+export function loadPluginConfig(configPath = getDefaultConfigPath(), opts = {}) {
     const read = readPrivateJsonFile(configPath);
     if (read.status === "missing") {
-        return { config: def, configPath, warning: "", secrets: [], explicitThresholds: new Set() };
+        const unit = opts.resolveDefaultSystemdUnit ? opts.resolveDefaultSystemdUnit() : "";
+        return {
+            config: defaultPluginConfig(unit),
+            configPath,
+            warning: "",
+            secrets: [],
+            explicitThresholds: new Set(),
+            legacyGpuPercentThresholds: {},
+        };
     }
     if (read.status !== "ok" || read.text === undefined) {
+        const unit = opts.resolveDefaultSystemdUnit ? opts.resolveDefaultSystemdUnit() : "";
         return {
-            config: def,
+            config: defaultPluginConfig(unit),
             configPath,
             warning: read.warning ?? "Unsafe config.json ignored",
             secrets: [],
             explicitThresholds: new Set(),
+            legacyGpuPercentThresholds: {},
         };
     }
     try {
         const parsed = JSON.parse(read.text);
-        const { config, warnings, explicitThresholds } = parseConfigJson(parsed);
+        const { config, warnings, explicitThresholds, legacyGpuPercentThresholds } = parseConfigJson(parsed, opts.resolveDefaultSystemdUnit);
         const secrets = config.endpoints.map((ep) => ep.apiKey).filter((k) => k.length > 0);
         return {
             config,
@@ -302,22 +328,25 @@ export function loadPluginConfig(configPath = getDefaultConfigPath()) {
             warning: warnings.join("; "),
             secrets,
             explicitThresholds,
+            legacyGpuPercentThresholds,
         };
     }
     catch {
+        const unit = opts.resolveDefaultSystemdUnit ? opts.resolveDefaultSystemdUnit() : "";
         return {
-            config: def,
+            config: defaultPluginConfig(unit),
             configPath,
             warning: "Malformed JSON in config.json; using defaults",
             secrets: [],
             explicitThresholds: new Set(),
+            legacyGpuPercentThresholds: {},
         };
     }
 }
-export function initConfigFile(configPath = getDefaultConfigPath(), hostThresholds) {
+export function initConfigFile(configPath = getDefaultConfigPath(), hostThresholds, defaultSystemdUnit = "") {
     const dir = dirname(configPath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const content = `${JSON.stringify(defaultConfigFileTemplate(hostThresholds), null, 2)}\n`;
+    const content = `${JSON.stringify(defaultConfigFileTemplate(hostThresholds, defaultSystemdUnit), null, 2)}\n`;
     try {
         writeFileSync(configPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
         return { created: true, repaired: false, path: configPath };

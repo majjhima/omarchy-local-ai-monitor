@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import qs.Commons as Commons
+import qs.Ui as Ui
 import "Model.js" as Model
 
 FocusScope {
@@ -59,22 +60,43 @@ FocusScope {
     ? panel.urgentColor
     : (panel.pressure && panel.pressure.ramWarn ? panel.warningColor : panel.accentColor)
 
-  readonly property real gpuWarnPct: panel.snapshot && panel.snapshot.config
-    ? Math.max(0, Math.min(100, panel.snapshot.config.warnGpuPercent))
-    : 85
-  readonly property real gpuUrgentPct: panel.snapshot && panel.snapshot.config
-    ? Math.max(0, Math.min(100, panel.snapshot.config.urgentGpuPercent))
-    : 95
+  readonly property real gpuTotalGib: panel.gpuBreakdown && panel.gpuBreakdown.hasGpu && panel.gpuBreakdown.pool.totalBytes > 0
+    ? panel.gpuBreakdown.pool.totalBytes / (1024 * 1024 * 1024)
+    : 0
+  readonly property real gpuWarnGib: panel.snapshot && panel.snapshot.config
+    ? panel.snapshot.config.warnGpuAvailableGib
+    : 8
+  readonly property real gpuUrgentGib: panel.snapshot && panel.snapshot.config
+    ? panel.snapshot.config.urgentGpuAvailableGib
+    : 4
+  readonly property real gpuWarnPct: panel.gpuTotalGib > 0 && panel.snapshot && panel.snapshot.config
+    ? Math.max(0, Math.min(100, ((panel.gpuTotalGib - panel.gpuWarnGib) / panel.gpuTotalGib) * 100))
+    : -1
+  readonly property real gpuUrgentPct: panel.gpuTotalGib > 0 && panel.snapshot && panel.snapshot.config
+    ? Math.max(0, Math.min(100, ((panel.gpuTotalGib - panel.gpuUrgentGib) / panel.gpuTotalGib) * 100))
+    : -1
   readonly property real ramTotalGib: panel.snapshot && panel.snapshot.system && panel.snapshot.system.memTotalBytes > 0
     ? panel.snapshot.system.memTotalBytes / (1024 * 1024 * 1024)
     : 0
+  readonly property real ramWarnGib: panel.snapshot && panel.snapshot.config
+    ? panel.snapshot.config.warnRamAvailableGib
+    : 12
+  readonly property real ramUrgentGib: panel.snapshot && panel.snapshot.config
+    ? panel.snapshot.config.urgentRamAvailableGib
+    : 4
   readonly property real ramWarnPct: panel.ramTotalGib > 0 && panel.snapshot && panel.snapshot.config
-    ? Math.max(0, Math.min(100, ((panel.ramTotalGib - panel.snapshot.config.warnRamAvailableGib) / panel.ramTotalGib) * 100))
+    ? Math.max(0, Math.min(100, ((panel.ramTotalGib - panel.ramWarnGib) / panel.ramTotalGib) * 100))
     : -1
   readonly property real ramUrgentPct: panel.ramTotalGib > 0 && panel.snapshot && panel.snapshot.config
-    ? Math.max(0, Math.min(100, ((panel.ramTotalGib - panel.snapshot.config.urgentRamAvailableGib) / panel.ramTotalGib) * 100))
+    ? Math.max(0, Math.min(100, ((panel.ramTotalGib - panel.ramUrgentGib) / panel.ramTotalGib) * 100))
     : -1
 
+  readonly property bool isRemoteEndpoint: panel.activeEndpoint !== null && !panel.activeEndpoint.isLocal
+  readonly property bool hasInstalledUnit: panel.activeEndpoint !== null
+    && panel.activeEndpoint.isLocal
+    && panel.activeEndpoint.systemdUnit !== ""
+    && panel.activeEndpoint.systemdUnitInstalled === true
+  readonly property var modelCounts: Model.summarizeEndpointModels(panel.activeEndpoint)
   readonly property var sortedModels: panel.activeEndpoint
     ? Model.sortModelsForDisplay(panel.activeEndpoint.models)
     : []
@@ -86,6 +108,12 @@ FocusScope {
     : []
   readonly property var historyList: panel.snapshot && panel.snapshot.history
     ? panel.snapshot.history
+    : []
+  readonly property var remoteHistoryList: panel.activeEndpoint && panel.activeEndpoint.history
+    ? panel.activeEndpoint.history
+    : []
+  readonly property var activeSlotsList: panel.activeEndpoint && panel.activeEndpoint.slots
+    ? panel.activeEndpoint.slots
     : []
   readonly property string lifecycle: panel.activeEndpoint ? panel.activeEndpoint.lifecycle : "stopped"
 
@@ -117,21 +145,58 @@ FocusScope {
     return dt.toLocaleTimeString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
   }
 
+  function formatThresholdGib(val) {
+    const n = Number(val)
+    if (!Number.isFinite(n)) return "--"
+    const decimals = Math.abs(n - Math.round(n)) < 0.05 ? 0 : 1
+    return Commons.I18n.formatNumber(n, decimals)
+  }
+
+  function cycleEndpoint(delta) {
+    const count = panel.endpointList.length
+    if (count <= 1) return
+    let idx = 0
+    if (panel.activeEndpoint) {
+      for (let i = 0; i < count; i += 1) {
+        const ep = panel.endpointList[i]
+        if (ep && ep.id === panel.activeEndpoint.id) {
+          idx = i
+          break
+        }
+      }
+    }
+    const next = (idx + delta + count) % count
+    const target = panel.endpointList[next]
+    if (target) panel.endpointSelected(target.id)
+  }
+
   function cycleTab(delta) {
-    const order = ["overview", "models", "processes"]
+    const order = panel.isRemoteEndpoint ? ["overview", "models"] : ["overview", "models", "processes"]
     const idx = Math.max(0, order.indexOf(panel.activeTab))
     const next = (idx + delta + order.length) % order.length
     panel.tabSelected(order[next])
   }
 
+  function ensureSelectedModelVisible(idx) {
+    if (panel.activeTab !== "models") return
+    const item = modelRepeater.itemAt(idx)
+    if (!item) return
+    const topY = item.y
+    const bottomY = item.y + item.height
+    if (topY < bodyFlick.contentY) {
+      bodyFlick.contentY = Math.max(0, topY)
+    } else if (bottomY > bodyFlick.contentY + bodyFlick.height) {
+      bodyFlick.contentY = Math.min(Math.max(0, bodyFlick.contentHeight - bodyFlick.height), bottomY - bodyFlick.height)
+    }
+  }
+
   function moveModelSelection(delta) {
+    if (panel.activeTab !== "models") return
     const count = panel.sortedModels.length
     if (count === 0) return
-    if (panel.activeTab !== "models") {
-      panel.tabSelected("models")
-    }
     const next = Math.max(0, Math.min(count - 1, panel.selectedModelIndex + delta))
     panel.modelIndexSelected(next)
+    Qt.callLater(function() { panel.ensureSelectedModelVisible(next) })
   }
 
   function activateSelectedModel() {
@@ -154,25 +219,19 @@ FocusScope {
     panel.toggleFavoriteRequested(m.id)
   }
 
+  Keys.priority: Keys.BeforeItem
   Keys.onPressed: function(event) {
     const rk = Commons.Util.readingKey(event, false)
+    const noMod = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0
+    const ch = event.text ? event.text.toLowerCase() : ""
     if (event.key === Qt.Key_Escape) {
       panel.closeRequested()
       event.accepted = true
-    } else if (event.key === Qt.Key_1) {
-      panel.tabSelected("overview")
-      event.accepted = true
-    } else if (event.key === Qt.Key_2) {
-      panel.tabSelected("models")
-      event.accepted = true
-    } else if (event.key === Qt.Key_3) {
-      panel.tabSelected("processes")
-      event.accepted = true
     } else if (event.key === Qt.Key_Tab) {
-      panel.cycleTab(1)
+      panel.cycleEndpoint((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
       event.accepted = true
     } else if (event.key === Qt.Key_Backtab) {
-      panel.cycleTab(-1)
+      panel.cycleEndpoint(-1)
       event.accepted = true
     } else if (rk === Qt.Key_Left) {
       panel.cycleTab(-1)
@@ -180,33 +239,39 @@ FocusScope {
     } else if (rk === Qt.Key_Right) {
       panel.cycleTab(1)
       event.accepted = true
-    } else if (event.key === Qt.Key_Down || event.text === "j") {
-      panel.moveModelSelection(1)
-      event.accepted = true
-    } else if (event.key === Qt.Key_Up || event.text === "k") {
-      panel.moveModelSelection(-1)
-      event.accepted = true
+    } else if (event.key === Qt.Key_Down || (noMod && ch === "j")) {
+      if (panel.activeTab === "models") {
+        panel.moveModelSelection(1)
+        event.accepted = true
+      }
+    } else if (event.key === Qt.Key_Up || (noMod && ch === "k")) {
+      if (panel.activeTab === "models") {
+        panel.moveModelSelection(-1)
+        event.accepted = true
+      }
     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
       if (panel.activeTab === "models") {
         panel.activateSelectedModel()
         event.accepted = true
       }
-    } else if (event.text === "f") {
+    } else if (noMod && ch === "f") {
       if (panel.activeTab === "models") {
         panel.favoriteSelectedModel()
         event.accepted = true
       }
-    } else if (event.text === "u") {
+    } else if (noMod && ch === "u") {
       if (panel.activeEndpoint && panel.activeEndpoint.activeModelId !== "") {
         panel.unloadModelRequested(panel.activeEndpoint.activeModelId)
       }
       event.accepted = true
-    } else if (event.text === "r") {
+    } else if (noMod && ch === "r") {
       panel.refreshRequested()
       event.accepted = true
-    } else if (event.text === "l") {
-      panel.openLogsRequested()
-      event.accepted = true
+    } else if (noMod && ch === "l") {
+      if (panel.hasInstalledUnit) {
+        panel.openLogsRequested()
+        event.accepted = true
+      }
     }
   }
 
@@ -348,7 +413,10 @@ FocusScope {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: panel.endpointSelected(epChip.modelData.id)
+            onClicked: {
+              panel.endpointSelected(epChip.modelData.id)
+              panel.forceActiveFocus()
+            }
           }
         }
       }
@@ -360,17 +428,22 @@ FocusScope {
       spacing: Commons.Style.space(6)
 
       Repeater {
-        model: [
-          { id: "overview", label: panel.strings.t("tab.overview") },
-          {
-            id: "models",
-            label: panel.strings.t("tab.models").arg(Commons.I18n.formatNumber(panel.sortedModels.length, 0))
-          },
-          {
-            id: "processes",
-            label: panel.strings.t("tab.processes").arg(Commons.I18n.formatNumber(panel.processList.length, 0))
+        model: {
+          const tabs = [
+            { id: "overview", label: panel.strings.t("tab.overview") },
+            {
+              id: "models",
+              label: panel.strings.t("tab.models").arg(Commons.I18n.formatNumber(panel.sortedModels.length, 0))
+            }
+          ]
+          if (!panel.isRemoteEndpoint) {
+            tabs.push({
+              id: "processes",
+              label: panel.strings.t("tab.processes").arg(Commons.I18n.formatNumber(panel.processList.length, 0))
+            })
           }
-        ]
+          return tabs
+        }
 
         delegate: Rectangle {
           id: tabDelegate
@@ -399,15 +472,18 @@ FocusScope {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: panel.tabSelected(tabDelegate.modelData.id)
+            onClicked: {
+              panel.tabSelected(tabDelegate.modelData.id)
+              panel.forceActiveFocus()
+            }
           }
         }
       }
     }
 
-    // ── Pressure alert banner (when warn or urgent) ──
+    // ── Pressure alert banner (local endpoints only, when warn or urgent) ──
     Rectangle {
-      visible: panel.pressure && panel.pressure.level !== "ok"
+      visible: !panel.isRemoteEndpoint && panel.pressure && panel.pressure.level !== "ok"
       width: parent.width
       radius: Math.max(Commons.Style.space(5), Commons.Style.cornerRadius)
       color: Commons.Util.alpha(
@@ -444,7 +520,7 @@ FocusScope {
     Flickable {
       id: bodyFlick
       width: parent.width
-      height: Math.min(bodyStack.implicitHeight, Commons.Style.space(640))
+      height: Math.min(bodyStack.implicitHeight, Commons.Style.space(720))
       contentWidth: width
       contentHeight: bodyStack.implicitHeight
       clip: true
@@ -693,11 +769,11 @@ FocusScope {
                 }
               }
 
-              // Quick engine action row (Unload when loaded; Start Service when local service stopped)
+              // Quick engine action row (Unload when loaded; Start Service when local installed service stopped)
               Row {
                 visible: panel.activeEndpoint !== null
                   && ((panel.activeEndpoint.reachable && panel.primaryModel !== null)
-                    || (!panel.activeEndpoint.reachable && panel.activeEndpoint.isLocal && panel.activeEndpoint.systemdUnit !== ""))
+                    || (!panel.activeEndpoint.reachable && panel.hasInstalledUnit))
                 width: parent.width
                 spacing: Commons.Style.space(6)
 
@@ -734,8 +810,7 @@ FocusScope {
                 Rectangle {
                   visible: panel.activeEndpoint
                     && !panel.activeEndpoint.reachable
-                    && panel.activeEndpoint.isLocal
-                    && panel.activeEndpoint.systemdUnit !== ""
+                    && panel.hasInstalledUnit
                   height: Commons.Style.space(26)
                   width: startSvcLabel.implicitWidth + Commons.Style.space(16)
                   radius: Math.max(Commons.Style.space(4), Commons.Style.cornerRadius)
@@ -766,8 +841,361 @@ FocusScope {
             }
           }
 
-          // 2. GPU Memory card (3-tier bar: AI / Other / Free)
+          // Remote Connection & Server card (remote endpoints only)
           Rectangle {
+            visible: panel.isRemoteEndpoint && panel.activeEndpoint !== null
+            width: parent.width
+            radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
+            color: Commons.Style.normalFill
+            border.width: 1
+            border.color: Commons.Style.normalBorderColor
+            implicitHeight: remoteConnCol.implicitHeight + Commons.Style.space(16)
+
+            Column {
+              id: remoteConnCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Commons.Style.space(8)
+              spacing: Commons.Style.space(6)
+
+              Item {
+                width: parent.width
+                height: Commons.Style.space(20)
+
+                PlainText {
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: panel.strings.t("remote.title")
+                  font.pixelSize: Commons.Style.font.body
+                  font.bold: true
+                }
+
+                Row {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Commons.Style.space(6)
+
+                  Rectangle {
+                    visible: panel.activeEndpoint !== null && panel.activeEndpoint.baseUrl !== ""
+                    radius: Commons.Style.space(4)
+                    color: panel.activeEndpoint && Model.isHttpsEndpoint(panel.activeEndpoint.baseUrl)
+                      ? Commons.Style.selectedFill
+                      : Commons.Util.alpha(panel.warningColor, 0.18)
+                    implicitWidth: transportLabel.implicitWidth + Commons.Style.space(8)
+                    implicitHeight: transportLabel.implicitHeight + Commons.Style.space(3)
+
+                    PlainText {
+                      id: transportLabel
+                      anchors.centerIn: parent
+                      font.pixelSize: Commons.Style.font.caption
+                      font.bold: true
+                      color: panel.activeEndpoint && Model.isHttpsEndpoint(panel.activeEndpoint.baseUrl)
+                        ? panel.popupSecondary
+                        : panel.warningColor
+                      text: panel.activeEndpoint && Model.isHttpsEndpoint(panel.activeEndpoint.baseUrl)
+                        ? panel.strings.t("remote.https")
+                        : panel.strings.t("remote.http")
+                    }
+                  }
+
+                  Rectangle {
+                    visible: panel.activeEndpoint !== null && panel.activeEndpoint.latencyMs !== null
+                    radius: Commons.Style.space(4)
+                    color: Commons.Style.selectedFill
+                    implicitWidth: latencyLabel.implicitWidth + Commons.Style.space(8)
+                    implicitHeight: latencyLabel.implicitHeight + Commons.Style.space(3)
+
+                    PlainText {
+                      id: latencyLabel
+                      anchors.centerIn: parent
+                      font.pixelSize: Commons.Style.font.caption
+                      font.bold: true
+                      color: panel.activeEndpoint && panel.activeEndpoint.latencyMs !== null && panel.activeEndpoint.latencyMs >= 150
+                        ? panel.warningColor
+                        : panel.popupText
+                      text: panel.activeEndpoint && panel.activeEndpoint.latencyMs !== null
+                        ? panel.strings.t("remote.latency").arg(Commons.I18n.formatNumber(panel.activeEndpoint.latencyMs, 0))
+                        : ""
+                    }
+                  }
+                }
+              }
+
+              PlainText {
+                width: parent.width
+                font.pixelSize: Commons.Style.font.bodySmall
+                color: panel.popupText
+                text: panel.activeEndpoint ? Model.formatEndpointHost(panel.activeEndpoint.baseUrl) : ""
+              }
+
+              Item {
+                visible: panel.activeEndpoint !== null && panel.activeEndpoint.reachable
+                width: parent.width
+                height: Commons.Style.space(16)
+
+                PlainText {
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupSecondary
+                  text: {
+                    const c = panel.modelCounts
+                    if (c.loading > 0) {
+                      return panel.strings.t("remote.modelsLoading")
+                        .arg(Commons.I18n.formatNumber(c.loading, 0))
+                        .arg(Commons.I18n.formatNumber(c.total, 0))
+                    }
+                    if (c.loaded === 0 && c.sleeping > 0) {
+                      return panel.strings.t("remote.modelsSleeping")
+                        .arg(Commons.I18n.formatNumber(c.sleeping, 0))
+                        .arg(Commons.I18n.formatNumber(c.total, 0))
+                    }
+                    return panel.strings.t("remote.modelsLoaded")
+                      .arg(Commons.I18n.formatNumber(c.loaded, 0))
+                      .arg(Commons.I18n.formatNumber(c.total, 0))
+                  }
+                }
+
+                PlainText {
+                  visible: panel.activeEndpoint !== null && panel.activeEndpoint.totalSlots > 0
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupSecondary
+                  text: panel.activeEndpoint && panel.activeEndpoint.totalSlots > 0
+                    ? panel.strings.tn("remote.slotsCount", panel.activeEndpoint.totalSlots)
+                        .arg(Commons.I18n.formatNumber(panel.activeEndpoint.totalSlots, 0))
+                    : ""
+                }
+              }
+
+              PlainText {
+                visible: panel.activeEndpoint !== null && panel.activeEndpoint.buildInfo !== ""
+                width: parent.width
+                font.pixelSize: Commons.Style.font.caption
+                color: panel.popupSecondary
+                text: panel.activeEndpoint && panel.activeEndpoint.buildInfo !== ""
+                  ? panel.strings.t("remote.build").arg(panel.activeEndpoint.buildInfo)
+                  : ""
+              }
+
+              PlainText {
+                visible: panel.activeEndpoint !== null && panel.activeEndpoint.metricsAvailable === false
+                width: parent.width
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                font.pixelSize: Commons.Style.font.caption
+                color: panel.warningColor
+                text: panel.strings.t("remote.metricsDisabled")
+              }
+
+              PlainText {
+                visible: panel.activeEndpoint !== null && panel.activeEndpoint.slotsAvailable === false
+                width: parent.width
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+                font.pixelSize: Commons.Style.font.caption
+                color: panel.warningColor
+                text: panel.strings.t("remote.slotsDisabled")
+              }
+            }
+          }
+
+          // Slots, Queue & Session Stats card (both local and remote endpoints)
+          Rectangle {
+            visible: panel.activeEndpoint !== null
+              && panel.activeEndpoint.reachable
+              && panel.primaryModel !== null
+            width: parent.width
+            radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
+            color: Commons.Style.normalFill
+            border.width: 1
+            border.color: Commons.Style.normalBorderColor
+            implicitHeight: remoteSessionCol.implicitHeight + Commons.Style.space(16)
+
+            Column {
+              id: remoteSessionCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Commons.Style.space(8)
+              spacing: Commons.Style.space(6)
+
+              Item {
+                width: parent.width
+                height: Commons.Style.space(20)
+
+                PlainText {
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: panel.strings.t("remote.sessionTitle")
+                  font.pixelSize: Commons.Style.font.body
+                  font.bold: true
+                }
+
+                PlainText {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  font.pixelSize: Commons.Style.font.caption
+                  font.bold: panel.activeEndpoint !== null
+                    && (panel.activeEndpoint.metrics.requestsProcessing > 0 || panel.activeEndpoint.metrics.requestsDeferred > 0)
+                  color: panel.activeEndpoint && panel.activeEndpoint.metrics.requestsDeferred > 0
+                    ? panel.warningColor
+                    : (panel.activeEndpoint && panel.activeEndpoint.metrics.requestsProcessing > 0
+                        ? panel.accentColor
+                        : panel.popupSecondary)
+                  text: panel.activeEndpoint
+                    ? panel.strings.t("engine.requestsValue")
+                        .arg(Commons.I18n.formatNumber(panel.activeEndpoint.metrics.requestsProcessing, 0))
+                        .arg(Commons.I18n.formatNumber(panel.activeEndpoint.metrics.requestsDeferred, 0))
+                    : ""
+                }
+              }
+
+              // Per-slot occupancy bars when multiple slots exist
+              Column {
+                visible: panel.activeSlotsList.length > 1
+                width: parent.width
+                spacing: Commons.Style.space(5)
+
+                Repeater {
+                  model: panel.activeSlotsList.slice(0, 6)
+                  delegate: Column {
+                    id: slotRowItem
+                    required property var modelData
+                    width: remoteSessionCol.width
+                    spacing: Commons.Style.space(2)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+
+                      PlainText {
+                        anchors.left: parent.left
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: slotRowItem.modelData.isProcessing
+                        color: slotRowItem.modelData.isProcessing ? panel.accentColor : panel.popupSecondary
+                        text: panel.strings.t("remote.slotRow")
+                            .arg(Commons.I18n.formatNumber(slotRowItem.modelData.id, 0))
+                          + " · "
+                          + panel.strings.t(slotRowItem.modelData.isProcessing ? "remote.slotActive" : "remote.slotIdle")
+                      }
+
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                        text: panel.strings.t("engine.contextPair")
+                          .arg(Model.formatContext(slotRowItem.modelData.usedTokens))
+                          .arg(Model.formatContext(slotRowItem.modelData.nCtx))
+                          .arg(Commons.I18n.formatNumber(Math.round(slotRowItem.modelData.fillPercent), 0))
+                      }
+                    }
+
+                    Rectangle {
+                      width: parent.width
+                      height: Commons.Style.space(5)
+                      radius: Commons.Style.space(2.5)
+                      color: Commons.Style.selectedFill
+                      clip: true
+
+                      Rectangle {
+                        width: Math.max(0, Math.min(parent.width, parent.width * (slotRowItem.modelData.fillPercent / 100)))
+                        height: parent.height
+                        radius: parent.radius
+                        color: slotRowItem.modelData.fillPercent >= 90
+                          ? panel.warningColor
+                          : (slotRowItem.modelData.isProcessing ? panel.accentColor : panel.otherMemColor)
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Session token totals + KV cache usage (compact single row)
+              Item {
+                visible: panel.activeEndpoint !== null
+                  && (panel.activeEndpoint.metrics.promptTokensTotal !== null
+                    || panel.activeEndpoint.metrics.tokensPredictedTotal !== null
+                    || panel.activeEndpoint.metrics.kvCacheUsageRatio !== null)
+                width: parent.width
+                height: Commons.Style.space(16)
+
+                PlainText {
+                  visible: panel.activeEndpoint !== null
+                    && (panel.activeEndpoint.metrics.promptTokensTotal !== null
+                      || panel.activeEndpoint.metrics.tokensPredictedTotal !== null)
+                  anchors.left: parent.left
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupText
+                  text: panel.activeEndpoint
+                    ? panel.strings.t("remote.sessionTokens")
+                        .arg(Model.formatTokenCount(panel.activeEndpoint.metrics.promptTokensTotal))
+                        .arg(Model.formatTokenCount(panel.activeEndpoint.metrics.tokensPredictedTotal))
+                    : ""
+                }
+
+                PlainText {
+                  visible: panel.activeEndpoint !== null
+                    && panel.activeEndpoint.metrics.kvCacheUsageRatio !== null
+                  anchors.right: parent.right
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupSecondary
+                  text: panel.activeEndpoint && panel.activeEndpoint.metrics.kvCacheUsageRatio !== null
+                    ? panel.strings.t("remote.kvCache")
+                        .arg(Commons.I18n.formatNumber(Math.round(panel.activeEndpoint.metrics.kvCacheUsageRatio * 100), 0))
+                    : ""
+                }
+              }
+
+              // Active model specs + KV preemptions (compact single row)
+              Item {
+                visible: (panel.primaryModel !== null
+                    && (panel.primaryModel.params > 0 || Model.formatModelMemoryLabel(panel.primaryModel) !== ""))
+                  || (panel.activeEndpoint !== null && panel.activeEndpoint.metrics.kvPreemptions > 0)
+                width: parent.width
+                height: Commons.Style.space(16)
+
+                PlainText {
+                  visible: panel.primaryModel !== null
+                    && (panel.primaryModel.params > 0 || Model.formatModelMemoryLabel(panel.primaryModel) !== "")
+                  anchors.left: parent.left
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupSecondary
+                  text: {
+                    if (!panel.primaryModel) return ""
+                    const paramsStr = Model.formatParamsCount(panel.primaryModel.params)
+                    const memStr = Model.formatModelMemoryLabel(panel.primaryModel)
+                    if (paramsStr !== "" && memStr !== "") {
+                      return panel.strings.t("remote.modelSpecs").arg(paramsStr).arg(memStr)
+                    }
+                    if (paramsStr !== "") {
+                      return panel.strings.t("remote.modelParamsOnly").arg(paramsStr)
+                    }
+                    return memStr
+                  }
+                }
+
+                PlainText {
+                  visible: panel.activeEndpoint !== null
+                    && panel.activeEndpoint.metrics.kvPreemptions > 0
+                  anchors.right: parent.right
+                  font.pixelSize: Commons.Style.font.caption
+                  font.bold: true
+                  color: panel.warningColor
+                  text: panel.activeEndpoint && panel.activeEndpoint.metrics.kvPreemptions > 0
+                    ? panel.strings.tn("remote.kvPreemptions", panel.activeEndpoint.metrics.kvPreemptions)
+                        .arg(Commons.I18n.formatNumber(panel.activeEndpoint.metrics.kvPreemptions, 0))
+                    : ""
+                }
+              }
+            }
+          }
+
+          // 2. GPU Memory card (local endpoints only; 3-tier bar: AI / Other / Free)
+          Rectangle {
+            visible: !panel.isRemoteEndpoint
             width: parent.width
             radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
             color: Commons.Style.normalFill
@@ -898,6 +1326,21 @@ FocusScope {
                     radius: 1
                     color: panel.warningColor
                     z: 2
+
+                    MouseArea {
+                      id: gpuWarnMouse
+                      anchors.fill: parent
+                      anchors.leftMargin: -5
+                      anchors.rightMargin: -5
+                      hoverEnabled: true
+                    }
+
+                    Ui.PanelToolTip {
+                      visible: gpuWarnMouse.containsMouse
+                      delay: 150
+                      text: panel.strings.t("threshold.gpuWarnTip")
+                        .arg(panel.formatThresholdGib(panel.gpuWarnGib))
+                    }
                   }
 
                   Rectangle {
@@ -909,6 +1352,21 @@ FocusScope {
                     radius: 1
                     color: panel.urgentColor
                     z: 3
+
+                    MouseArea {
+                      id: gpuUrgentMouse
+                      anchors.fill: parent
+                      anchors.leftMargin: -5
+                      anchors.rightMargin: -5
+                      hoverEnabled: true
+                    }
+
+                    Ui.PanelToolTip {
+                      visible: gpuUrgentMouse.containsMouse
+                      delay: 150
+                      text: panel.strings.t("threshold.gpuUrgentTip")
+                        .arg(panel.formatThresholdGib(panel.gpuUrgentGib))
+                    }
                   }
                 }
 
@@ -1016,8 +1474,9 @@ FocusScope {
             }
           }
 
-          // 3. System Memory & CPU card (3-tier bar with matching color legend)
+          // 3. System Memory & CPU card (local endpoints only; 3-tier bar with matching color legend)
           Rectangle {
+            visible: !panel.isRemoteEndpoint
             width: parent.width
             radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
             color: Commons.Style.normalFill
@@ -1118,6 +1577,21 @@ FocusScope {
                   radius: 1
                   color: panel.warningColor
                   z: 2
+
+                  MouseArea {
+                    id: ramWarnMouse
+                    anchors.fill: parent
+                    anchors.leftMargin: -5
+                    anchors.rightMargin: -5
+                    hoverEnabled: true
+                  }
+
+                  Ui.PanelToolTip {
+                    visible: ramWarnMouse.containsMouse
+                    delay: 150
+                    text: panel.strings.t("threshold.ramWarnTip")
+                      .arg(panel.formatThresholdGib(panel.ramWarnGib))
+                  }
                 }
 
                 Rectangle {
@@ -1129,6 +1603,21 @@ FocusScope {
                   radius: 1
                   color: panel.urgentColor
                   z: 3
+
+                  MouseArea {
+                    id: ramUrgentMouse
+                    anchors.fill: parent
+                    anchors.leftMargin: -5
+                    anchors.rightMargin: -5
+                    hoverEnabled: true
+                  }
+
+                  Ui.PanelToolTip {
+                    visible: ramUrgentMouse.containsMouse
+                    delay: 150
+                    text: panel.strings.t("threshold.ramUrgentTip")
+                      .arg(panel.formatThresholdGib(panel.ramUrgentGib))
+                  }
                 }
               }
 
@@ -1224,9 +1713,9 @@ FocusScope {
             }
           }
 
-          // 4. Rolling Activity History card (with gaps where data was not collected)
+          // 4. Rolling Activity History card (local endpoints only; gaps where data was not collected)
           Rectangle {
-            visible: panel.historyList.length > 0
+            visible: !panel.isRemoteEndpoint && panel.historyList.length > 0
             width: parent.width
             radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
             color: Commons.Style.normalFill
@@ -1403,13 +1892,208 @@ FocusScope {
                     SparklineGraph {
                       width: parent.width
                       height: Commons.Style.space(28)
-                      samples: panel.historyList
+                      samples: panel.remoteHistoryList.length > 0 ? panel.remoteHistoryList : panel.historyList
                       valueKey: "genTokPerSec"
                       minValue: 0
                       autoScaleMax: true
                       gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
                       lineColor: panel.accentColor
                       fillColor: Commons.Util.alpha(panel.accentColor, 0.2)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // R3. Remote Activity History card (Gen Speed, Context %, Latency ms)
+          Rectangle {
+            visible: panel.isRemoteEndpoint && panel.remoteHistoryList.length > 0
+            width: parent.width
+            radius: Math.max(Commons.Style.space(6), Commons.Style.cornerRadius)
+            color: Commons.Style.normalFill
+            border.width: 1
+            border.color: Commons.Style.normalBorderColor
+            implicitHeight: remoteHistCol.implicitHeight + Commons.Style.space(14)
+
+            Column {
+              id: remoteHistCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Commons.Style.space(8)
+              spacing: Commons.Style.space(6)
+
+              Item {
+                width: parent.width
+                height: Commons.Style.space(18)
+
+                PlainText {
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: panel.strings.t("remote.historyTitle")
+                  font.pixelSize: Commons.Style.font.bodySmall
+                  font.bold: true
+                }
+
+                PlainText {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: panel.strings.t("history.window")
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.popupSecondary
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Commons.Style.space(6)
+
+                // Remote Sparkline 1: Gen Speed tok/s
+                Rectangle {
+                  width: (parent.width - Commons.Style.space(12)) / 3
+                  radius: Commons.Style.space(4)
+                  color: Commons.Style.selectedFill
+                  implicitHeight: rSpeedSparkCol.implicitHeight + Commons.Style.space(10)
+
+                  Column {
+                    id: rSpeedSparkCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Commons.Style.space(5)
+                    spacing: Commons.Style.space(3)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+                      PlainText {
+                        anchors.left: parent.left
+                        text: panel.strings.t("history.genSpeed")
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                      }
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: panel.accentColor
+                        text: panel.activeEndpoint && panel.activeEndpoint.metrics.genTokPerSec !== null
+                          ? Commons.I18n.formatNumber(panel.activeEndpoint.metrics.genTokPerSec, 0)
+                          : "--"
+                      }
+                    }
+
+                    SparklineGraph {
+                      width: parent.width
+                      height: Commons.Style.space(28)
+                      samples: panel.remoteHistoryList
+                      valueKey: "genTokPerSec"
+                      minValue: 0
+                      autoScaleMax: true
+                      gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
+                      lineColor: panel.accentColor
+                      fillColor: Commons.Util.alpha(panel.accentColor, 0.2)
+                    }
+                  }
+                }
+
+                // Remote Sparkline 2: Context Fill %
+                Rectangle {
+                  width: (parent.width - Commons.Style.space(12)) / 3
+                  radius: Commons.Style.space(4)
+                  color: Commons.Style.selectedFill
+                  implicitHeight: rCtxSparkCol.implicitHeight + Commons.Style.space(10)
+
+                  Column {
+                    id: rCtxSparkCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Commons.Style.space(5)
+                    spacing: Commons.Style.space(3)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+                      PlainText {
+                        anchors.left: parent.left
+                        text: panel.strings.t("history.context")
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                      }
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: panel.slotFill && panel.slotFill.fillPercent >= 90 ? panel.warningColor : panel.accentColor
+                        text: panel.slotFill && panel.slotFill.nCtx > 0
+                          ? Commons.I18n.formatNumber(Math.round(panel.slotFill.fillPercent), 0) + "%"
+                          : "--"
+                      }
+                    }
+
+                    SparklineGraph {
+                      width: parent.width
+                      height: Commons.Style.space(28)
+                      samples: panel.remoteHistoryList
+                      valueKey: "contextFillPercent"
+                      minValue: 0
+                      maxValue: 100
+                      gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
+                      lineColor: panel.slotFill && panel.slotFill.fillPercent >= 90 ? panel.warningColor : panel.accentColor
+                      fillColor: Commons.Util.alpha(panel.slotFill && panel.slotFill.fillPercent >= 90 ? panel.warningColor : panel.accentColor, 0.2)
+                    }
+                  }
+                }
+
+                // Remote Sparkline 3: Latency ms
+                Rectangle {
+                  width: (parent.width - Commons.Style.space(12)) / 3
+                  radius: Commons.Style.space(4)
+                  color: Commons.Style.selectedFill
+                  implicitHeight: rLatSparkCol.implicitHeight + Commons.Style.space(10)
+
+                  Column {
+                    id: rLatSparkCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Commons.Style.space(5)
+                    spacing: Commons.Style.space(3)
+
+                    Item {
+                      width: parent.width
+                      height: Commons.Style.space(14)
+                      PlainText {
+                        anchors.left: parent.left
+                        text: panel.strings.t("history.latency")
+                        font.pixelSize: Commons.Style.font.caption
+                        color: panel.popupSecondary
+                      }
+                      PlainText {
+                        anchors.right: parent.right
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: panel.activeEndpoint && panel.activeEndpoint.latencyMs !== null && panel.activeEndpoint.latencyMs >= 150
+                          ? panel.warningColor
+                          : panel.popupText
+                        text: panel.activeEndpoint && panel.activeEndpoint.latencyMs !== null
+                          ? Commons.I18n.formatNumber(panel.activeEndpoint.latencyMs, 0) + "ms"
+                          : "--"
+                      }
+                    }
+
+                    SparklineGraph {
+                      width: parent.width
+                      height: Commons.Style.space(28)
+                      samples: panel.remoteHistoryList
+                      valueKey: "latencyMs"
+                      minValue: 0
+                      autoScaleMax: true
+                      gapThresholdMs: Math.max(45000, panel.snapshot.config.pollIdleSec * 2200)
+                      lineColor: panel.otherMemColor
+                      fillColor: Commons.Util.alpha(panel.otherMemColor, 0.2)
                     }
                   }
                 }
@@ -1431,7 +2115,9 @@ FocusScope {
             elide: Text.ElideNone
             font.pixelSize: Commons.Style.font.caption
             color: panel.popupSecondary
-            text: panel.strings.t("models.hint")
+            text: panel.hasInstalledUnit
+              ? panel.strings.t("models.hint")
+              : panel.strings.t("models.hintNoLogs")
           }
 
           Rectangle {
@@ -1453,6 +2139,7 @@ FocusScope {
           }
 
           Repeater {
+            id: modelRepeater
             model: panel.sortedModels
             delegate: Rectangle {
               id: modelRow
@@ -1479,7 +2166,10 @@ FocusScope {
                 id: modelMouse
                 anchors.fill: parent
                 hoverEnabled: true
-                onClicked: panel.modelIndexSelected(modelRow.index)
+                onClicked: {
+                  panel.modelIndexSelected(modelRow.index)
+                  panel.forceActiveFocus()
+                }
               }
 
               Column {
@@ -1798,7 +2488,7 @@ FocusScope {
               }
 
               PlainText {
-                visible: panel.activeEndpoint && panel.activeEndpoint.isLocal && panel.activeEndpoint.systemdUnit !== ""
+                visible: panel.hasInstalledUnit
                 width: parent.width
                 font.pixelSize: Commons.Style.font.caption
                 color: panel.popupSecondary
@@ -1816,8 +2506,7 @@ FocusScope {
                 Repeater {
                   model: {
                     const btns = []
-                    const ep = panel.activeEndpoint
-                    if (ep && ep.isLocal && ep.systemdUnit !== "") {
+                    if (panel.hasInstalledUnit) {
                       btns.push({ id: "start", label: panel.strings.t("action.startUnit") })
                       btns.push({ id: "stop", label: panel.strings.t("action.stopUnit") })
                       btns.push({ id: "restart", label: panel.strings.t("action.restartUnit") })

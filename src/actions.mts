@@ -12,23 +12,42 @@ export function getProvider(kind: string): InferenceProvider | null {
   return PROVIDERS[kind] ?? null;
 }
 
-export function readSystemdUnitState(unit: string, scope: "user" | "system"): string {
-  if (!unit || !isValidSystemdUnit(unit)) return "";
-  const args = scope === "user" ? ["--user", "is-active", unit] : ["is-active", unit];
+export interface SystemdUnitInfo {
+  installed: boolean;
+  activeState: string;
+}
+
+export function parseSystemdShowOutput(output: string): SystemdUnitInfo {
+  const lines = output.split(/\r?\n/);
+  const loadState = (lines[0] ?? "").trim();
+  const activeState = (lines[1] ?? "").trim();
+  const installed = loadState === "loaded";
+  return {
+    installed,
+    activeState: installed ? activeState || "inactive" : "",
+  };
+}
+
+export function readSystemdUnitInfo(unit: string, scope: "user" | "system"): SystemdUnitInfo {
+  if (!unit || !isValidSystemdUnit(unit)) return { installed: false, activeState: "" };
+  const args =
+    scope === "user"
+      ? ["--user", "show", "-p", "LoadState", "-p", "ActiveState", "--value", unit]
+      : ["show", "-p", "LoadState", "-p", "ActiveState", "--value", unit];
   try {
-    return execFileSync("systemctl", args, {
+    const out = execFileSync("systemctl", args, {
       encoding: "utf8",
       timeout: 1500,
       stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  } catch (err) {
-    const out = (err as { stdout?: Buffer | string }).stdout;
-    if (out) {
-      const txt = String(out).trim();
-      if (txt) return txt;
-    }
-    return "inactive";
+    });
+    return parseSystemdShowOutput(out);
+  } catch {
+    return { installed: false, activeState: "" };
   }
+}
+
+export function readSystemdUnitState(unit: string, scope: "user" | "system"): string {
+  return readSystemdUnitInfo(unit, scope).activeState;
 }
 
 export function runSystemdUnitOp(
@@ -98,6 +117,9 @@ export async function executeEndpointAction(opts: {
     const op = opts.serviceOp;
     if (op !== "start" && op !== "stop" && op !== "restart") {
       return { ok: false, message: "Invalid service operation" };
+    }
+    if (!readSystemdUnitInfo(opts.endpoint.systemdUnit, opts.endpoint.systemdScope).installed) {
+      return { ok: false, message: "Systemd unit is not installed" };
     }
     return runSystemdUnitOp(opts.endpoint.systemdUnit, opts.endpoint.systemdScope, op);
   }

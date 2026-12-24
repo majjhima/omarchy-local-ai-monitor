@@ -14,7 +14,8 @@ An [Omarchy](https://omarchy.org/) shell bar-widget plugin (`io.github.majjhima.
   - Shows live prompt and generation `tok/s` (plus recent `min / avg / max`) from `/metrics`, active slot context fullness from `/slots`, and preset `ctx-size` / modalities from `/v1/models`.
   - Persists per-`(model, ctx)` speed history, favorite pins (`★`), and remembered resident memory sizes locally so unloaded models show expected `tok/s` and estimated/remembered RAM before loading.
   - 1-click **Load / Switch / Unload** with single-model swap safety (`unload_before_load`, waiting for child exit before loading), plus systemd **Start / Stop / Restart** service controls on the Processes tab.
-- **Rolling Activity History:** 5-minute rolling sparklines for GPU memory %, System RAM %, and generation `tok/s` with explicit gaps wherever data was not collected.
+- **Rolling Activity History & Remote Endpoint Mode:** 5-minute rolling sparklines for GPU memory %, System RAM %, and generation `tok/s` on local endpoints — and dedicated **Remote Endpoint** and **Remote Activity** (gen speed, context %, latency ms) cards when a remote endpoint is selected (hiding local GPU/RAM cards and the Processes tab). **Slots & Session** (per-slot bars, active/queued counts, session token totals, KV cache/preemptions) is shown for both local and remote endpoints whenever a model is loaded.
+- **Threshold visibility:** Memory cards display warning and urgent threshold lines (in unified `GiB free`) with hover tooltips.
 - **Process rollup & stray AI visibility:** Rolls up worker child processes (such as `llama serve-child`) under their parent server card, surfaces stray local AI/GPU compute processes, and redacts sensitive CLI flags/tokens automatically.
 - **Adaptive, sleep-safe polling:** Polls quickly (`2s`) only when the popup is open or a model is loading/generating; slows to `10s` when ready and `30s` when idle; never hits inference endpoints or wakes sleeping models (`--sleep-idle-seconds`); pauses automatically when fullscreen, bar hidden, or session locked.
 - **Keyboard-first popup & full Omarchy theming:** Supports horizontal and vertical bars, live Omarchy theme colors, motion settings, and localization via `Commons.Translations`.
@@ -36,7 +37,7 @@ omarchy plugin remove io.github.majjhima.local-ai-monitor
 
 ## Configuration
 
-The plugin runs out of the box with zero configuration against a local `llama.cpp` server on `http://127.0.0.1:9931` (`llama-router.service`).
+The plugin runs out of the box with zero configuration against a local `llama.cpp` server on `http://127.0.0.1:9931`. `systemd_unit` defaults to `""` unless `llama-router.service` is installed (`LoadState=loaded`) in your user systemd session, so fresh installs without a service do not show inactive service controls.
 
 To customize endpoints (including optional remote LAN/VPN hosts), display toggles, polling tiers, or memory pressure thresholds, click the gear icon in the popup (or **Config** in the Processes tab) to initialize and edit:
 
@@ -86,8 +87,8 @@ Example configuration (mode `0600`):
     "poll_idle_sec": 30
   },
   "thresholds": {
-    "warn_gpu_percent": 85,
-    "urgent_gpu_percent": 95,
+    "warn_gpu_available_gib": 8,
+    "urgent_gpu_available_gib": 4,
     "warn_ram_available_gib": 12,
     "urgent_ram_available_gib": 4,
     "stray_gpu_min_mib": 64
@@ -106,17 +107,17 @@ Speed history, remembered model memory sizes, favorites, rolling history samples
 
 When `config.json` does not exist yet (or omits a threshold key), the plugin automatically selects sensible defaults based on your detected GPU topology and total RAM — and initializes new `config.json` files (`--init-config`) with those host-appropriate values. Any value you explicitly set in `config.json` always takes precedence.
 
-- `warn_gpu_percent` / `urgent_gpu_percent`: GPU pool usage % thresholds for warning / urgent highlights.
+- `warn_gpu_available_gib` / `urgent_gpu_available_gib`: Available GPU memory / unified pool (GiB) thresholds at or below which warning / urgent highlights trigger. (Legacy `warn_gpu_percent` / `urgent_gpu_percent` keys remain supported as a fallback when the GiB keys are omitted.)
 - `warn_ram_available_gib` / `urgent_ram_available_gib`: Available System RAM (GiB) thresholds at or below which warning / urgent alerts trigger.
 - `stray_gpu_min_mib`: Minimum GPU memory (MiB, default `64`) required before an unrecognized non-desktop process (outside known AI names like `llama`, `ollama`, `vllm`, `whisper`, etc.) is surfaced as a **Stray** GPU-compute process on the Processes tab.
 
 Recommended baselines (assuming a typical desktop with a browser and editor running):
 
-| Host profile                                                    | `warn_gpu_percent` | `urgent_gpu_percent` | `warn_ram_available_gib` | `urgent_ram_available_gib` | Reasoning                                                                                                                                                    |
-| --------------------------------------------------------------- | -----------------: | -------------------: | -----------------------: | -------------------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Large unified AMD APU** (`>= 120 GiB` RAM, e.g. 128–192 GiB)  |               `90` |                 `96` |                     `16` |                        `8` | 90% still leaves ~15–18 GiB GTT headroom; 16 GiB free RAM absorbs browser/IDE spikes, while <8 GiB begins evicting hot `mmap` weights and hitting swap/zram. |
-| **Mid-size unified AMD APU** (`40–119 GiB` RAM, e.g. 48–64 GiB) |               `85` |                 `94` |                     `10` |                        `5` | Balances large GTT model allocations against desktop headroom without premature alerts.                                                                      |
-| **Discrete GPU** (e.g. 8–24 GiB NVIDIA/AMD VRAM, 32 GiB RAM)    |               `88` |                 `95` |                      `8` |                        `4` | Discrete VRAM is packed tightly by design (~95% is near OOM) and does not draw from System RAM, so RAM pressure is purely OS + apps + `RssAnon`.             |
+| Host profile                                                    | `warn_gpu_available_gib` | `urgent_gpu_available_gib` | `warn_ram_available_gib` | `urgent_ram_available_gib` | Reasoning                                                                                                                                             |
+| --------------------------------------------------------------- | -----------------------: | -------------------------: | -----------------------: | -------------------------: | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Large unified AMD APU** (`>= 120 GiB` RAM, e.g. 128–192 GiB)  |                     `16` |                        `8` |                     `16` |                        `8` | Keeps 16/8 GiB headroom for other services, browser/IDE spikes, and avoids evicting hot `mmap` weights or hitting swap/zram.                          |
+| **Mid-size unified AMD APU** (`40–119 GiB` RAM, e.g. 48–64 GiB) |                      `8` |                        `4` |                     `10` |                        `5` | Balances large GTT model allocations against desktop headroom without premature alerts.                                                               |
+| **Discrete GPU** (e.g. 8 GiB / 12–16 GiB / 24 GiB VRAM)         |              `1 / 2 / 3` |            `0.5 / 1 / 1.5` |               `8` / `12` |                  `4` / `6` | Discrete VRAM is packed tightly by design and does not draw from System RAM, so RAM pressure is purely OS + apps + `RssAnon` (`12/6` at `>= 48 GiB`). |
 
 ## Launching CLI Agent Harnesses with the Active Model
 
@@ -146,13 +147,14 @@ The same pattern works with `pi` (e.g., `pi --model="local-llama/$active" "$@"`)
   - **Left-click:** Toggle detail popup
   - **Middle-click:** Force refresh
 - **Popup keyboard shortcuts:**
-  - `1` / `2` / `3`, `Tab`, `←` / `→`: Switch between **Overview**, **Models**, and **Processes**
-  - `↑` / `↓` or `j` / `k`: Navigate models
+  - `Tab` / `Shift+Tab`: Switch between configured endpoints
+  - `←` / `→`: Switch between **Overview**, **Models**, and **Processes** tabs
+  - `↑` / `↓` or `j` / `k`: Navigate models (on the **Models** tab)
   - `Enter` / `Space`: Load, switch to, or unload the selected model
   - `f`: Toggle favorite (`★`) on the selected model
   - `u`: Unload active model
   - `r`: Refresh immediately
-  - `l`: Open systemd unit logs (`journalctl`) in terminal
+  - `l`: Open systemd unit logs (`journalctl`) in terminal (when an installed unit is configured)
   - `Esc`: Close popup
 
 ## Security & Privacy Disclosure

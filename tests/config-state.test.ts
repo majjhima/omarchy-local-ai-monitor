@@ -10,13 +10,16 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { parseSystemdShowOutput } from "../src/actions.mjs";
 import {
+  defaultPluginConfig,
   initConfigFile,
   isValidSystemdUnit,
   loadPluginConfig,
   validateEndpointUrl,
 } from "../src/config.mjs";
 import {
+  appendEndpointHistorySample,
   appendHistorySample,
   emptyState,
   isFavoriteModel,
@@ -80,11 +83,35 @@ describe("URL and systemd unit validators", () => {
 });
 
 describe("config.json fail-closed security and init", () => {
-  it("falls back cleanly to defaults when config.json does not exist", () => {
+  it("falls back cleanly to defaults with empty systemdUnit when not installed", () => {
     const dir = makeTempDir();
     const res = loadPluginConfig(join(dir, "config.json"));
     expect(res.warning).toBe("");
     expect(res.config.endpoints[0]?.baseUrl).toBe("http://127.0.0.1:9931");
+    expect(res.config.endpoints[0]?.systemdUnit).toBe("");
+    expect(defaultPluginConfig("llama-router.service").endpoints[0]?.systemdUnit).toBe(
+      "llama-router.service",
+    );
+
+    const detected = loadPluginConfig(join(dir, "config.json"), {
+      resolveDefaultSystemdUnit: () => "llama-router.service",
+    });
+    expect(detected.config.endpoints[0]?.systemdUnit).toBe("llama-router.service");
+  });
+
+  it("parses systemctl show LoadState/ActiveState output accurately", () => {
+    expect(parseSystemdShowOutput("not-found\ninactive\n")).toEqual({
+      installed: false,
+      activeState: "",
+    });
+    expect(parseSystemdShowOutput("loaded\ninactive\n")).toEqual({
+      installed: true,
+      activeState: "inactive",
+    });
+    expect(parseSystemdShowOutput("loaded\nactive\n")).toEqual({
+      installed: true,
+      activeState: "active",
+    });
   });
 
   it("bootstraps mode-0600 config atomically and repairs open permissions without overwriting", () => {
@@ -92,17 +119,32 @@ describe("config.json fail-closed security and init", () => {
     const cfgPath = join(dir, "config.json");
 
     const first = initConfigFile(cfgPath, {
-      warnGpuPercent: 90,
-      urgentGpuPercent: 96,
+      warnGpuAvailableGib: 16,
+      urgentGpuAvailableGib: 8,
       warnRamAvailableGib: 16,
       urgentRamAvailableGib: 8,
     });
     expect(first.created).toBe(true);
     expect(statSync(cfgPath).mode & 0o777).toBe(0o600);
     const seeded = loadPluginConfig(cfgPath);
-    expect(seeded.config.publicConfig.warnGpuPercent).toBe(90);
+    expect(seeded.config.publicConfig.warnGpuAvailableGib).toBe(16);
+    expect(seeded.config.publicConfig.urgentGpuAvailableGib).toBe(8);
     expect(seeded.config.publicConfig.urgentRamAvailableGib).toBe(8);
+    expect(seeded.explicitThresholds.has("warn_gpu_available_gib")).toBe(true);
     expect(seeded.explicitThresholds.has("urgent_ram_available_gib")).toBe(true);
+
+    // Legacy percent thresholds are preserved in legacyGpuPercentThresholds when GiB keys are omitted
+    const legacyPath = join(dir, "legacy.json");
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        thresholds: { warn_gpu_percent: 88, urgent_gpu_percent: 96 },
+      }),
+      { mode: 0o600 },
+    );
+    const legacy = loadPluginConfig(legacyPath);
+    expect(legacy.explicitThresholds.has("warn_gpu_available_gib")).toBe(false);
+    expect(legacy.legacyGpuPercentThresholds).toEqual({ warn: 88, urgent: 96 });
 
     // Simulate user edit + overly open permissions
     const custom = JSON.stringify({
@@ -186,6 +228,18 @@ describe("state.json speed cache persistence", () => {
       genTokPerSec: 27.2,
       gpuBusyPercent: 91,
     });
+    appendEndpointHistorySample(state, "workstation", {
+      tsMs: 1000,
+      genTokPerSec: 32.0,
+      contextFillPercent: 20.5,
+      latencyMs: 14,
+    });
+    appendEndpointHistorySample(state, "workstation", {
+      tsMs: 5000,
+      genTokPerSec: 34.5,
+      contextFillPercent: 25.0,
+      latencyMs: 16,
+    });
     saveLocalState(state, statePath);
 
     const reloaded = loadLocalState(statePath);
@@ -193,5 +247,7 @@ describe("state.json speed cache persistence", () => {
     expect(reloaded.memoryCache[key]?.residentBytes).toBe(131_500_000_000);
     expect(reloaded.favoriteModels).toContain("local::coder-moe:Q4_K_M");
     expect(reloaded.history).toHaveLength(2);
+    expect(reloaded.endpointHistory.workstation).toHaveLength(2);
+    expect(reloaded.endpointHistory.workstation?.[1]?.latencyMs).toBe(16);
   });
 });

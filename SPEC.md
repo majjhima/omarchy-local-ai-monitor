@@ -44,8 +44,8 @@ All local hardware telemetry is auto-detected at runtime with zero root privileg
     - On discrete-GPU or CPU-only hosts: `AI = min(used, sum(ai.rssAnon))`, `Other = max(0, used - AI)`, `Free = MemAvailable`.
     - On unified-memory AMD APUs where kernel-pinned GTT pages consume system RAM outside `MemAvailable`: `AI = min(used, aiGpuGtt + sum(ai.rssAnon))`, `Other = max(0, used - AI)`, `Free = MemAvailable`, with the tooltip/sub-line breaking out `GTT` and `Anon RAM` separately so `AI + Other + Free === MemTotal` always holds without double-counting `mmap` `RssFile`.
 - **Proactive Memory Pressure Thresholds (Configurable):**
-  - Default warning threshold: GPU pool usage `>= 85%` OR available System RAM `< min(12 GiB, 25% of total RAM)` (configurable via `warn_gpu_percent`, `urgent_gpu_percent`, `warn_ram_available_gib`, `urgent_ram_available_gib`).
-  - Default urgent threshold: GPU pool usage `>= 95%` OR available System RAM `< min(4 GiB, 10% of total RAM)`.
+  - Both GPU pool and System RAM alerts use unified `GiB free` thresholds (`warn_gpu_available_gib`, `urgent_gpu_available_gib`, `warn_ram_available_gib`, `urgent_ram_available_gib`) with host-aware defaults across large/mid unified AMD APUs, discrete GPUs, and CPU-only hosts (and legacy fallback support for `warn_gpu_percent` / `urgent_gpu_percent`).
+  - Generic fallback defaults: GPU pool `<= 8 GiB` free (warn) / `<= 4 GiB` free (urgent); System RAM `<= 12 GiB` free (warn) / `<= 4 GiB` free (urgent).
 - **System Vitals:**
   - CPU utilization % computed from `/proc/stat` deltas between samples (persisted in lightweight local state so stateless collector invocations can compute accurate CPU % without sleeping).
   - System RAM used / available / total, and optional swap / zram summary when present.
@@ -183,8 +183,8 @@ No environment variable overrides, no `shell.json` widget settings, and never re
     "poll_idle_sec": 30
   },
   "thresholds": {
-    "warn_gpu_percent": 85,
-    "urgent_gpu_percent": 95,
+    "warn_gpu_available_gib": 8,
+    "urgent_gpu_available_gib": 4,
     "warn_ram_available_gib": 12,
     "urgent_ram_available_gib": 4,
     "stray_gpu_min_mib": 64

@@ -375,6 +375,24 @@ export function parseLlamaMetricsText(text) {
         requestsDeferred: Math.max(0, Math.round(values.get("llamacpp:requests_deferred") ?? 0)),
         nTokensMax: Math.max(0, Math.round(values.get("llamacpp:n_tokens_max") ?? 0)),
         kvPreemptions: Math.max(0, Math.round(values.get("llamacpp:kv_preemptions_total") ?? 0)),
+        kvCacheUsageRatio: values.has("llamacpp:kv_cache_usage_ratio")
+            ? Math.max(0, Math.min(1, values.get("llamacpp:kv_cache_usage_ratio") ?? 0))
+            : null,
+        kvCacheTokens: values.has("llamacpp:kv_cache_tokens")
+            ? Math.max(0, Math.round(values.get("llamacpp:kv_cache_tokens") ?? 0))
+            : null,
+    };
+}
+export function parseLlamaPropsResponse(rawJson) {
+    const root = asObj(rawJson);
+    const rawBuild = typeof root.build_info === "string" ? root.build_info.trim() : "";
+    const totalSlotsRaw = Number(root.total_slots ?? 0);
+    const genSettings = asObj(root.default_generation_settings);
+    const defaultCtxRaw = Number(genSettings.n_ctx ?? 0);
+    return {
+        buildInfo: rawBuild.slice(0, 64),
+        totalSlots: Number.isFinite(totalSlotsRaw) && totalSlotsRaw > 0 ? Math.round(totalSlotsRaw) : 0,
+        defaultCtx: Number.isFinite(defaultCtxRaw) && defaultCtxRaw > 0 ? Math.round(defaultCtxRaw) : 0,
     };
 }
 export function computeMetricsFromPrometheus(parsed, prevBaseline, cachedSpeed, nowMs) {
@@ -435,6 +453,14 @@ export function computeMetricsFromPrometheus(parsed, prevBaseline, cachedSpeed, 
             requestsDeferred: parsed.requestsDeferred,
             nTokensMax: parsed.nTokensMax,
             kvPreemptions: parsed.kvPreemptions,
+            promptTokensTotal: parsed.promptTokensTotal !== null && parsed.promptTokensTotal >= 0
+                ? Math.round(parsed.promptTokensTotal)
+                : null,
+            tokensPredictedTotal: parsed.tokensPredictedTotal !== null && parsed.tokensPredictedTotal >= 0
+                ? Math.round(parsed.tokensPredictedTotal)
+                : null,
+            kvCacheUsageRatio: parsed.kvCacheUsageRatio,
+            kvCacheTokens: parsed.kvCacheTokens,
         },
         nextBaseline,
         sampledGenTokPerSec,
@@ -558,11 +584,20 @@ export const llamaCppProvider = {
             systemdUnit: endpoint.systemdUnit,
             systemdScope: endpoint.systemdScope,
             systemdState: ctx.systemdState,
+            systemdUnitInstalled: ctx.systemdUnitInstalled,
             unloadBeforeLoad: endpoint.unloadBeforeLoad,
+            latencyMs: null,
+            buildInfo: "",
+            totalSlots: 0,
+            metricsAvailable: null,
+            slotsAvailable: null,
+            history: [],
             error: "",
         });
         let modelsRes;
+        let latencyMs = null;
         try {
+            const t0 = Date.now();
             modelsRes = await ctx.request({
                 method: "GET",
                 url: `${endpoint.baseUrl}/v1/models`,
@@ -571,6 +606,7 @@ export const llamaCppProvider = {
                 maxBytes: 512 * 1024,
                 secrets: ctx.secrets,
             });
+            latencyMs = Math.max(0, Date.now() - t0);
         }
         catch (err) {
             const msg = err instanceof Error ? err.message : "Connection failed";
@@ -607,10 +643,14 @@ export const llamaCppProvider = {
         const activeModel = models.find((m) => m.id === activeModelId) ?? null;
         let slots = [];
         let metrics = emptyMetrics();
-        // Sleep-safe probing: only query /metrics & /slots when a model is actively loaded.
+        let buildInfo = "";
+        let propsTotalSlots = 0;
+        let metricsAvailable = null;
+        let slotsAvailable = null;
+        // Sleep-safe probing: only query /metrics, /slots & /props when a model is actively loaded.
         if (activeModel && activeModel.status === "loaded") {
             const modelQuery = mode === "router" ? `?model=${encodeURIComponent(activeModel.id)}` : "";
-            const [metricsSettled, slotsSettled] = await Promise.allSettled([
+            const [metricsSettled, slotsSettled, propsSettled] = await Promise.allSettled([
                 ctx.request({
                     method: "GET",
                     url: `${endpoint.baseUrl}/metrics${modelQuery}`,
@@ -627,42 +667,77 @@ export const llamaCppProvider = {
                     maxBytes: 256 * 1024,
                     secrets: ctx.secrets,
                 }),
+                ctx.request({
+                    method: "GET",
+                    url: `${endpoint.baseUrl}/props${modelQuery}`,
+                    headers,
+                    timeoutMs,
+                    maxBytes: 256 * 1024,
+                    secrets: ctx.secrets,
+                }),
             ]);
-            if (slotsSettled.status === "fulfilled" &&
-                slotsSettled.value.status >= 200 &&
-                slotsSettled.value.status < 300) {
-                try {
-                    slots = parseLlamaSlotsResponse(JSON.parse(slotsSettled.value.body));
-                    if (activeModel.ctxSize === 0 && slots[0] && slots[0].nCtx > 0) {
-                        activeModel.ctxSize = slots[0].nCtx;
+            if (propsSettled.status === "fulfilled") {
+                if (propsSettled.value.status >= 200 && propsSettled.value.status < 300) {
+                    try {
+                        const parsedProps = parseLlamaPropsResponse(JSON.parse(propsSettled.value.body));
+                        buildInfo = parsedProps.buildInfo;
+                        propsTotalSlots = parsedProps.totalSlots;
+                        if (activeModel.ctxSize === 0 && parsedProps.defaultCtx > 0) {
+                            activeModel.ctxSize = parsedProps.defaultCtx;
+                        }
+                    }
+                    catch {
+                        // ignore malformed /props
                     }
                 }
-                catch {
-                    // ignore malformed /slots
+            }
+            if (slotsSettled.status === "fulfilled") {
+                const st = slotsSettled.value.status;
+                if (st >= 200 && st < 300) {
+                    slotsAvailable = true;
+                    try {
+                        slots = parseLlamaSlotsResponse(JSON.parse(slotsSettled.value.body));
+                        if (activeModel.ctxSize === 0 && slots[0] && slots[0].nCtx > 0) {
+                            activeModel.ctxSize = slots[0].nCtx;
+                        }
+                    }
+                    catch {
+                        // ignore malformed /slots
+                    }
+                }
+                else if (st === 403 || st === 404 || st === 501) {
+                    slotsAvailable = false;
                 }
             }
-            if (metricsSettled.status === "fulfilled" &&
-                metricsSettled.value.status >= 200 &&
-                metricsSettled.value.status < 300 &&
-                metricsSettled.value.body.trim() !== "") {
-                const parsedProm = parseLlamaMetricsText(metricsSettled.value.body);
-                const bKey = metricBaselineKey(endpoint.id, activeModel.id);
-                const prevBaseline = ctx.state.metricBaselines[bKey] ?? null;
-                const computed = computeMetricsFromPrometheus(parsedProm, prevBaseline, activeModel.cachedSpeed, ctx.nowMs);
-                if (computed.nextBaseline) {
-                    ctx.state.metricBaselines[bKey] = computed.nextBaseline;
+            if (metricsSettled.status === "fulfilled") {
+                const st = metricsSettled.value.status;
+                if (st >= 200 && st < 300) {
+                    metricsAvailable = true;
+                    if (metricsSettled.value.body.trim() !== "") {
+                        const parsedProm = parseLlamaMetricsText(metricsSettled.value.body);
+                        const bKey = metricBaselineKey(endpoint.id, activeModel.id);
+                        const prevBaseline = ctx.state.metricBaselines[bKey] ?? null;
+                        const computed = computeMetricsFromPrometheus(parsedProm, prevBaseline, activeModel.cachedSpeed, ctx.nowMs);
+                        if (computed.nextBaseline) {
+                            ctx.state.metricBaselines[bKey] = computed.nextBaseline;
+                        }
+                        const sKey = speedCacheKey(endpoint.id, activeModel.id, activeModel.ctxSize);
+                        const updatedStats = updateSpeedCache(ctx.state, sKey, computed.sampledGenTokPerSec, computed.sampledPromptTokPerSec, ctx.nowMs);
+                        if (updatedStats) {
+                            activeModel.cachedSpeed = updatedStats;
+                            computed.metrics.minGenTokPerSec = updatedStats.minGenTokPerSec;
+                            computed.metrics.avgGenTokPerSec = updatedStats.avgGenTokPerSec;
+                            computed.metrics.maxGenTokPerSec = updatedStats.maxGenTokPerSec;
+                        }
+                        metrics = computed.metrics;
+                    }
                 }
-                const sKey = speedCacheKey(endpoint.id, activeModel.id, activeModel.ctxSize);
-                const updatedStats = updateSpeedCache(ctx.state, sKey, computed.sampledGenTokPerSec, computed.sampledPromptTokPerSec, ctx.nowMs);
-                if (updatedStats) {
-                    activeModel.cachedSpeed = updatedStats;
-                    computed.metrics.minGenTokPerSec = updatedStats.minGenTokPerSec;
-                    computed.metrics.avgGenTokPerSec = updatedStats.avgGenTokPerSec;
-                    computed.metrics.maxGenTokPerSec = updatedStats.maxGenTokPerSec;
+                else if (st === 403 || st === 404 || st === 501) {
+                    metricsAvailable = false;
                 }
-                metrics = computed.metrics;
             }
         }
+        const totalSlots = propsTotalSlots > 0 ? propsTotalSlots : slots.length;
         const lifecycle = deriveLifecycle(models, slots, metrics);
         return {
             id: endpoint.id,
@@ -680,7 +755,14 @@ export const llamaCppProvider = {
             systemdUnit: endpoint.systemdUnit,
             systemdScope: endpoint.systemdScope,
             systemdState: ctx.systemdState,
+            systemdUnitInstalled: ctx.systemdUnitInstalled,
             unloadBeforeLoad: endpoint.unloadBeforeLoad,
+            latencyMs,
+            buildInfo,
+            totalSlots,
+            metricsAvailable,
+            slotsAvailable,
+            history: [],
             error: "",
         };
     },

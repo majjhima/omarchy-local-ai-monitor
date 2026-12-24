@@ -75,8 +75,8 @@ export function defaultPublicConfig() {
         pollFastSec: 2,
         pollActiveSec: 10,
         pollIdleSec: 30,
-        warnGpuPercent: 85,
-        urgentGpuPercent: 95,
+        warnGpuAvailableGib: 8,
+        urgentGpuAvailableGib: 4,
         warnRamAvailableGib: 12,
         urgentRamAvailableGib: 4,
         strayGpuMinMib: 64,
@@ -129,6 +129,10 @@ export function emptyMetrics() {
         requestsDeferred: 0,
         nTokensMax: 0,
         kvPreemptions: 0,
+        promptTokensTotal: null,
+        tokensPredictedTotal: null,
+        kvCacheUsageRatio: null,
+        kvCacheTokens: null,
     };
 }
 export function emptySnapshot() {
@@ -254,6 +258,21 @@ function normalizeHistorySample(raw) {
         gpuBusyPercent: busyPct !== null ? clamp(busyPct, 0, 100) : null,
     };
 }
+function normalizeEndpointHistorySample(raw) {
+    const obj = asRecord(raw);
+    const tsMs = Math.round(nonNeg(obj.tsMs));
+    if (tsMs <= 0)
+        return null;
+    const genTps = nullableFiniteNum(obj.genTokPerSec);
+    const ctxPct = nullableFiniteNum(obj.contextFillPercent);
+    const latencyMs = nullableFiniteNum(obj.latencyMs);
+    return {
+        tsMs,
+        genTokPerSec: genTps !== null && genTps >= 0 ? genTps : null,
+        contextFillPercent: ctxPct !== null ? clamp(ctxPct, 0, 100) : null,
+        latencyMs: latencyMs !== null && latencyMs >= 0 ? Math.round(latencyMs) : null,
+    };
+}
 function normalizeSlot(raw) {
     const obj = asRecord(raw);
     const nCtx = Math.round(nonNeg(obj.nCtx));
@@ -275,6 +294,10 @@ function normalizeMetrics(raw) {
         const n = nullableFiniteNum(v);
         return n !== null && n >= 0 ? n : null;
     };
+    const kvRatioRaw = nullableFiniteNum(obj.kvCacheUsageRatio);
+    const promptTot = nonNegNullable(obj.promptTokensTotal);
+    const predTot = nonNegNullable(obj.tokensPredictedTotal);
+    const kvTok = nonNegNullable(obj.kvCacheTokens);
     return {
         promptTokPerSec: nonNegNullable(obj.promptTokPerSec),
         genTokPerSec: nonNegNullable(obj.genTokPerSec),
@@ -285,6 +308,10 @@ function normalizeMetrics(raw) {
         requestsDeferred: Math.round(nonNeg(obj.requestsDeferred)),
         nTokensMax: Math.round(nonNeg(obj.nTokensMax)),
         kvPreemptions: Math.round(nonNeg(obj.kvPreemptions)),
+        promptTokensTotal: promptTot !== null ? Math.round(promptTot) : null,
+        tokensPredictedTotal: predTot !== null ? Math.round(predTot) : null,
+        kvCacheUsageRatio: kvRatioRaw !== null ? clamp(kvRatioRaw, 0, 1) : null,
+        kvCacheTokens: kvTok !== null ? Math.round(kvTok) : null,
     };
 }
 function normalizeEndpoint(raw) {
@@ -304,12 +331,26 @@ function normalizeEndpoint(raw) {
     for (let i = 0; i < slotsRaw.length && slots.length < 32; i += 1) {
         slots.push(normalizeSlot(slotsRaw[i]));
     }
+    const historyRaw = Array.isArray(obj.history) ? obj.history : [];
+    const history = [];
+    for (let i = 0; i < historyRaw.length && history.length < 120; i += 1) {
+        const h = normalizeEndpointHistorySample(historyRaw[i]);
+        if (h)
+            history.push(h);
+    }
+    const isLocal = obj.isLocal !== false;
+    const systemdUnit = str(obj.systemdUnit, 128);
+    const systemdState = str(obj.systemdState, 32);
+    const systemdUnitInstalled = obj.systemdUnitInstalled !== undefined
+        ? obj.systemdUnitInstalled === true
+        : isLocal && systemdUnit !== "" && systemdState !== "" && systemdState !== "not-found";
+    const rawLatency = nullableFiniteNum(obj.latencyMs);
     return {
         id,
         name: str(obj.name, 64) || id,
         kind: "llama-cpp",
         baseUrl: str(obj.baseUrl, 200),
-        isLocal: obj.isLocal !== false,
+        isLocal,
         reachable: obj.reachable === true,
         mode: obj.mode === "standalone" ? "standalone" : "router",
         lifecycle: normalizeLifecycle(obj.lifecycle),
@@ -317,10 +358,17 @@ function normalizeEndpoint(raw) {
         models,
         slots,
         metrics: normalizeMetrics(obj.metrics),
-        systemdUnit: str(obj.systemdUnit, 128),
+        systemdUnit,
         systemdScope: obj.systemdScope === "system" ? "system" : "user",
-        systemdState: str(obj.systemdState, 32),
+        systemdState,
+        systemdUnitInstalled,
         unloadBeforeLoad: obj.unloadBeforeLoad !== false,
+        latencyMs: rawLatency !== null && rawLatency >= 0 ? Math.round(rawLatency) : null,
+        buildInfo: str(obj.buildInfo, 64),
+        totalSlots: Math.round(nonNeg(obj.totalSlots)),
+        metricsAvailable: typeof obj.metricsAvailable === "boolean" ? obj.metricsAvailable : null,
+        slotsAvailable: typeof obj.slotsAvailable === "boolean" ? obj.slotsAvailable : null,
+        history,
         error: str(obj.error, 200),
     };
 }
@@ -429,10 +477,10 @@ function normalizeConfig(raw) {
         pollFastSec: Math.round(clamp(finiteNum(obj.pollFastSec, def.pollFastSec), 1, 30)),
         pollActiveSec: Math.round(clamp(finiteNum(obj.pollActiveSec, def.pollActiveSec), 2, 120)),
         pollIdleSec: Math.round(clamp(finiteNum(obj.pollIdleSec, def.pollIdleSec), 5, 300)),
-        warnGpuPercent: Math.round(clamp(finiteNum(obj.warnGpuPercent, def.warnGpuPercent), 50, 99)),
-        urgentGpuPercent: Math.round(clamp(finiteNum(obj.urgentGpuPercent, def.urgentGpuPercent), 60, 100)),
-        warnRamAvailableGib: clamp(finiteNum(obj.warnRamAvailableGib, def.warnRamAvailableGib), 0.5, 512),
-        urgentRamAvailableGib: clamp(finiteNum(obj.urgentRamAvailableGib, def.urgentRamAvailableGib), 0.5, 512),
+        warnGpuAvailableGib: clamp(finiteNum(obj.warnGpuAvailableGib, def.warnGpuAvailableGib), 0.25, 512),
+        urgentGpuAvailableGib: clamp(finiteNum(obj.urgentGpuAvailableGib, def.urgentGpuAvailableGib), 0.25, 512),
+        warnRamAvailableGib: clamp(finiteNum(obj.warnRamAvailableGib, def.warnRamAvailableGib), 0.25, 512),
+        urgentRamAvailableGib: clamp(finiteNum(obj.urgentRamAvailableGib, def.urgentRamAvailableGib), 0.25, 512),
         strayGpuMinMib: Math.round(clamp(finiteNum(obj.strayGpuMinMib, def.strayGpuMinMib), 1, 4096)),
         terminalCommand: str(obj.terminalCommand, 96) || def.terminalCommand,
         showBtop: obj.showBtop !== undefined ? obj.showBtop === true : def.showBtop,
@@ -644,42 +692,48 @@ export function computeMaxSlotFill(endpoint) {
     };
 }
 /**
- * Selects sensible default GPU and System RAM warning/urgent thresholds based on the
- * detected host hardware profile (used when config.json does not exist or omits a field).
+ * Selects sensible default GPU and System RAM warning/urgent thresholds (in GiB free)
+ * based on the detected host hardware profile (used when config.json does not exist or omits a field).
  */
 export function recommendedThresholdsForHost(gpu, memTotalBytes) {
     const totalRamGib = memTotalBytes > 0 ? memTotalBytes / GIB : 0;
     if (gpu.vendor !== "none" && gpu.unifiedMemory) {
         if (totalRamGib >= 120) {
             return {
-                warnGpuPercent: 90,
-                urgentGpuPercent: 96,
+                warnGpuAvailableGib: 16,
+                urgentGpuAvailableGib: 8,
                 warnRamAvailableGib: 16,
                 urgentRamAvailableGib: 8,
             };
         }
         if (totalRamGib >= 40) {
             return {
-                warnGpuPercent: 85,
-                urgentGpuPercent: 94,
+                warnGpuAvailableGib: 8,
+                urgentGpuAvailableGib: 4,
                 warnRamAvailableGib: 10,
                 urgentRamAvailableGib: 5,
             };
         }
+        const poolGib = gpu.poolTotalBytes > 0 ? gpu.poolTotalBytes / GIB : totalRamGib;
+        const warnGpu = poolGib > 0 ? Math.max(2, Math.round(poolGib * 0.15)) : 4;
+        const urgentGpu = poolGib > 0 ? Math.max(1, Math.round(poolGib * 0.08)) : 2;
         const warnRam = totalRamGib > 0 ? Math.max(4, Math.round(totalRamGib * 0.25)) : 8;
         const urgentRam = totalRamGib > 0 ? Math.max(2, Math.round(totalRamGib * 0.12)) : 4;
         return {
-            warnGpuPercent: 85,
-            urgentGpuPercent: 94,
+            warnGpuAvailableGib: warnGpu,
+            urgentGpuAvailableGib: urgentGpu,
             warnRamAvailableGib: warnRam,
             urgentRamAvailableGib: urgentRam,
         };
     }
     if (gpu.vendor !== "none") {
         // Discrete GPU (VRAM does not draw from System RAM)
+        const poolGib = gpu.poolTotalBytes / GIB;
+        const warnGpu = poolGib >= 20 ? 3 : poolGib >= 12 ? 2 : 1;
+        const urgentGpu = poolGib >= 20 ? 1.5 : poolGib >= 12 ? 1 : 0.5;
         return {
-            warnGpuPercent: 88,
-            urgentGpuPercent: 95,
+            warnGpuAvailableGib: warnGpu,
+            urgentGpuAvailableGib: urgentGpu,
             warnRamAvailableGib: totalRamGib >= 48 ? 12 : 8,
             urgentRamAvailableGib: totalRamGib >= 48 ? 6 : 4,
         };
@@ -688,8 +742,8 @@ export function recommendedThresholdsForHost(gpu, memTotalBytes) {
     const warnRam = totalRamGib >= 48 ? 12 : totalRamGib > 0 ? Math.max(4, Math.round(totalRamGib * 0.25)) : 8;
     const urgentRam = totalRamGib >= 48 ? 6 : totalRamGib > 0 ? Math.max(2, Math.round(totalRamGib * 0.12)) : 4;
     return {
-        warnGpuPercent: 85,
-        urgentGpuPercent: 95,
+        warnGpuAvailableGib: 2,
+        urgentGpuAvailableGib: 1,
         warnRamAvailableGib: warnRam,
         urgentRamAvailableGib: urgentRam,
     };
@@ -697,13 +751,18 @@ export function recommendedThresholdsForHost(gpu, memTotalBytes) {
 export function evaluatePressure(snapshot) {
     const cfg = snapshot.config;
     const gpuPool = computeGpuBreakdown(snapshot.gpu).pool;
-    const gpuPercent = snapshot.gpu.vendor !== "none" && !snapshot.gpu.suspended ? gpuPool.usedPercent : 0;
+    const gpuActive = snapshot.gpu.vendor !== "none" && !snapshot.gpu.suspended;
+    const gpuTotalGib = gpuActive ? gpuPool.totalBytes / GIB : 0;
+    const gpuAvailableGib = gpuTotalGib > 0 ? gpuPool.freeBytes / GIB : 0;
+    const gpuPercent = gpuActive ? gpuPool.usedPercent : 0;
     const totalRamGib = snapshot.system.memTotalBytes / GIB;
     const ramAvailableGib = snapshot.system.memAvailableBytes / GIB;
+    const effectiveGpuWarnGib = gpuTotalGib > 0 ? Math.min(cfg.warnGpuAvailableGib, gpuTotalGib) : cfg.warnGpuAvailableGib;
+    const effectiveGpuUrgentGib = gpuTotalGib > 0 ? Math.min(cfg.urgentGpuAvailableGib, gpuTotalGib) : cfg.urgentGpuAvailableGib;
     const effectiveRamWarnGib = totalRamGib > 0 ? Math.min(cfg.warnRamAvailableGib, totalRamGib) : cfg.warnRamAvailableGib;
     const effectiveRamUrgentGib = totalRamGib > 0 ? Math.min(cfg.urgentRamAvailableGib, totalRamGib) : cfg.urgentRamAvailableGib;
-    const gpuUrgent = snapshot.gpu.poolTotalBytes > 0 && gpuPercent >= cfg.urgentGpuPercent;
-    const gpuWarn = !gpuUrgent && snapshot.gpu.poolTotalBytes > 0 && gpuPercent >= cfg.warnGpuPercent;
+    const gpuUrgent = gpuTotalGib > 0 && gpuAvailableGib <= effectiveGpuUrgentGib;
+    const gpuWarn = !gpuUrgent && gpuTotalGib > 0 && gpuAvailableGib <= effectiveGpuWarnGib;
     const ramUrgent = totalRamGib > 0 && ramAvailableGib <= effectiveRamUrgentGib;
     const ramWarn = !ramUrgent && totalRamGib > 0 && ramAvailableGib <= effectiveRamWarnGib;
     let level = "ok";
@@ -713,7 +772,7 @@ export function evaluatePressure(snapshot) {
         level = "warn";
     const reasons = [];
     if (gpuUrgent || gpuWarn) {
-        reasons.push(`GPU ${Math.round(gpuPercent)}%`);
+        reasons.push(`GPU ${gpuAvailableGib.toFixed(1)} GiB free`);
     }
     if (ramUrgent || ramWarn) {
         reasons.push(`RAM ${ramAvailableGib.toFixed(1)} GiB free`);
@@ -721,6 +780,7 @@ export function evaluatePressure(snapshot) {
     return {
         level,
         gpuPercent,
+        gpuAvailableGib,
         ramAvailableGib,
         gpuWarn,
         gpuUrgent,
@@ -732,10 +792,17 @@ export function evaluatePressure(snapshot) {
 export function evaluateSeverity(snapshot, selectedEndpointId) {
     if (snapshot.error !== "")
         return "error";
+    const ep = selectEndpoint(snapshot.endpoints, selectedEndpointId);
+    if (ep && !ep.isLocal) {
+        if (ep.lifecycle === "error")
+            return "error";
+        if (ep.lifecycle === "generating" || ep.lifecycle === "loading")
+            return "active";
+        return "ok";
+    }
     const pressure = evaluatePressure(snapshot);
     if (pressure.level === "urgent")
         return "urgent";
-    const ep = selectEndpoint(snapshot.endpoints, selectedEndpointId);
     if (ep && ep.lifecycle === "error")
         return "error";
     if (pressure.level === "warn")
@@ -751,6 +818,9 @@ export function computeRecommendedPollSec(snapshot, popupOpen, selectedEndpointI
     const ep = selectEndpoint(snapshot.endpoints, selectedEndpointId);
     if (ep && (ep.lifecycle === "generating" || ep.lifecycle === "loading")) {
         return cfg.pollFastSec;
+    }
+    if (ep && !ep.isLocal) {
+        return ep.lifecycle === "ready" ? cfg.pollActiveSec : cfg.pollIdleSec;
     }
     let hasActiveProc = false;
     if (snapshot.processes && typeof snapshot.processes.length === "number") {
@@ -773,6 +843,9 @@ export function computePollTier(snapshot, popupOpen, selectedEndpointId) {
     const ep = selectEndpoint(snapshot.endpoints, selectedEndpointId);
     if (ep && (ep.lifecycle === "generating" || ep.lifecycle === "loading"))
         return "fast";
+    if (ep && !ep.isLocal) {
+        return ep.lifecycle === "ready" ? "active" : "idle";
+    }
     let hasGpuProc = false;
     if (snapshot.processes && typeof snapshot.processes.length === "number") {
         for (let i = 0; i < snapshot.processes.length; i += 1) {
@@ -842,6 +915,66 @@ export function formatModelMemoryLabel(model) {
         return `~${formatBytes(model.estimatedMemBytes)}`;
     return "";
 }
+export function formatEndpointHost(baseUrl) {
+    const clean = typeof baseUrl === "string" ? baseUrl.trim() : "";
+    if (clean === "")
+        return "";
+    const m = /^https?:\/\/([^/?#]+)/i.exec(clean);
+    if (m?.[1])
+        return sanitizePlainText(m[1], 96);
+    return sanitizePlainText(clean, 96);
+}
+export function isHttpsEndpoint(baseUrl) {
+    return typeof baseUrl === "string" && /^https:\/\//i.test(baseUrl.trim());
+}
+export function formatTokenCount(tokens) {
+    if (tokens === null || !Number.isFinite(tokens) || tokens < 0)
+        return "--";
+    if (tokens >= 1000000) {
+        return `${(tokens / 1000000).toFixed(1)}M`;
+    }
+    if (tokens >= 1000) {
+        const k = tokens / 1000;
+        return `${tokens >= 100000 ? Math.round(k) : k.toFixed(1)}K`;
+    }
+    return String(Math.round(tokens));
+}
+export function formatParamsCount(params) {
+    const n = finiteNum(params, 0);
+    if (n <= 0)
+        return "";
+    if (n >= 1000000000) {
+        const b = n / 1000000000;
+        return `${b >= 10 || Math.abs(b - Math.round(b)) < 0.05 ? Math.round(b) : b.toFixed(1)}B`;
+    }
+    if (n >= 1000000) {
+        return `${Math.round(n / 1000000)}M`;
+    }
+    return "";
+}
+export function summarizeEndpointModels(endpoint) {
+    const summary = { total: 0, loaded: 0, loading: 0, sleeping: 0, unloaded: 0, failed: 0 };
+    if (!endpoint?.models || typeof endpoint.models.length !== "number") {
+        return summary;
+    }
+    summary.total = endpoint.models.length;
+    for (let i = 0; i < endpoint.models.length; i += 1) {
+        const m = endpoint.models[i];
+        if (!m)
+            continue;
+        if (m.status === "loaded")
+            summary.loaded += 1;
+        else if (m.status === "loading")
+            summary.loading += 1;
+        else if (m.status === "sleeping")
+            summary.sleeping += 1;
+        else if (m.status === "failed")
+            summary.failed += 1;
+        else
+            summary.unloaded += 1;
+    }
+    return summary;
+}
 export function shortenModelName(id, maxLen = 28) {
     const clean = sanitizePlainText(id, 180);
     if (clean === "")
@@ -862,12 +995,18 @@ export function formatBarLabel(snapshot, opts = {}) {
     const showModel = opts.showBarModel !== undefined ? opts.showBarModel : cfg.showBarModel;
     const ep = selectEndpoint(snapshot.endpoints, opts.selectedEndpointId);
     const primary = selectPrimaryModel(ep);
+    const isRemote = ep !== null && !ep.isLocal;
     const parts = [];
     if (ep && ep.lifecycle === "generating") {
         if (showSpeed && ep.metrics.genTokPerSec !== null && ep.metrics.genTokPerSec > 0) {
             parts.push(formatTokPerSec(ep.metrics.genTokPerSec));
         }
-        if (showGpuMem && snapshot.gpu.poolTotalBytes > 0) {
+        if (isRemote) {
+            if (showModel && primary) {
+                parts.push(shortenModelName(primary.displayName, 16));
+            }
+        }
+        else if (showGpuMem && snapshot.gpu.poolTotalBytes > 0) {
             parts.push(formatCompactBytes(snapshot.gpu.poolUsedBytes));
         }
         if (showContext) {
@@ -879,7 +1018,7 @@ export function formatBarLabel(snapshot, opts = {}) {
     }
     if (ep && ep.lifecycle === "loading") {
         parts.push("Loading…");
-        if (showGpuMem && snapshot.gpu.poolTotalBytes > 0) {
+        if (!isRemote && showGpuMem && snapshot.gpu.poolTotalBytes > 0) {
             parts.push(formatCompactBytes(snapshot.gpu.poolUsedBytes));
         }
         return parts.join(" · ");
@@ -888,7 +1027,7 @@ export function formatBarLabel(snapshot, opts = {}) {
         if (showModel && primary) {
             parts.push(shortenModelName(primary.displayName, 16));
         }
-        if (showGpuMem && snapshot.gpu.poolTotalBytes > 0) {
+        if (!isRemote && showGpuMem && snapshot.gpu.poolTotalBytes > 0) {
             parts.push(formatCompactBytes(snapshot.gpu.poolUsedBytes));
         }
         if (showContext) {
@@ -897,6 +1036,9 @@ export function formatBarLabel(snapshot, opts = {}) {
                 parts.push(`${Math.round(fill.fillPercent)}%`);
         }
         return parts.join(" · ");
+    }
+    if (isRemote) {
+        return "";
     }
     // Calm idle / stopped state: show GPU memory only if pressure warning or active stray AI GPU usage
     const pressure = evaluatePressure(snapshot);
@@ -910,6 +1052,7 @@ export function formatBarLabel(snapshot, opts = {}) {
 export function buildTooltipText(snapshot, opts = {}) {
     const ep = selectEndpoint(snapshot.endpoints, opts.selectedEndpointId);
     const primary = selectPrimaryModel(ep);
+    const isRemote = ep !== null && !ep.isLocal;
     const lines = [];
     if (ep) {
         const state = ep.lifecycle.toUpperCase();
@@ -925,17 +1068,26 @@ export function buildTooltipText(snapshot, opts = {}) {
         if (fill.nCtx > 0) {
             lines.push(`Context: ${formatContext(fill.usedTokens)} / ${formatContext(fill.nCtx)} (${Math.round(fill.fillPercent)}%)`);
         }
-    }
-    if (snapshot.gpu.vendor !== "none" && snapshot.gpu.poolTotalBytes > 0) {
-        if (snapshot.gpu.unifiedMemory) {
-            lines.push(`GPU Pool: ${formatBytes(snapshot.gpu.poolUsedBytes)} / ${formatBytes(snapshot.gpu.poolTotalBytes)} (VRAM ${formatBytes(snapshot.gpu.vramUsedBytes)} + GTT ${formatBytes(snapshot.gpu.gttUsedBytes)})`);
+        if (isRemote) {
+            const host = formatEndpointHost(ep.baseUrl);
+            if (host !== "")
+                lines.push(`Host: ${host}`);
+            if (ep.latencyMs !== null)
+                lines.push(`Latency: ${ep.latencyMs} ms`);
         }
-        else {
-            lines.push(`VRAM: ${formatBytes(snapshot.gpu.vramUsedBytes)} / ${formatBytes(snapshot.gpu.vramTotalBytes)}`);
-        }
     }
-    if (snapshot.system.memTotalBytes > 0) {
-        lines.push(`RAM: ${formatBytes(snapshot.system.memUsedBytes)} / ${formatBytes(snapshot.system.memTotalBytes)} (${formatBytes(snapshot.system.memAvailableBytes)} free)`);
+    if (!isRemote) {
+        if (snapshot.gpu.vendor !== "none" && snapshot.gpu.poolTotalBytes > 0) {
+            if (snapshot.gpu.unifiedMemory) {
+                lines.push(`GPU Pool: ${formatBytes(snapshot.gpu.poolUsedBytes)} / ${formatBytes(snapshot.gpu.poolTotalBytes)} (VRAM ${formatBytes(snapshot.gpu.vramUsedBytes)} + GTT ${formatBytes(snapshot.gpu.gttUsedBytes)})`);
+            }
+            else {
+                lines.push(`VRAM: ${formatBytes(snapshot.gpu.vramUsedBytes)} / ${formatBytes(snapshot.gpu.vramTotalBytes)}`);
+            }
+        }
+        if (snapshot.system.memTotalBytes > 0) {
+            lines.push(`RAM: ${formatBytes(snapshot.system.memUsedBytes)} / ${formatBytes(snapshot.system.memTotalBytes)} (${formatBytes(snapshot.system.memAvailableBytes)} free)`);
+        }
     }
     if (snapshot.warning !== "")
         lines.push(`Note: ${snapshot.warning}`);
@@ -972,12 +1124,203 @@ function buildSyntheticHistory(nowMs, gpuBase, ramBase, tpsBase) {
     }
     return samples;
 }
+function buildSyntheticEndpointHistory(nowMs, tpsBase, ctxBase, latencyBase) {
+    const samples = [];
+    const earlierCount = 12;
+    for (let i = 0; i < earlierCount; i += 1) {
+        const tsMs = nowMs - (270 - i * 8) * 1000;
+        const wave = Math.sin(i * 0.7) * 2.2;
+        samples.push({
+            tsMs,
+            genTokPerSec: tpsBase > 0 ? (i >= 4 && i <= 9 ? Math.round((tpsBase * 0.9 + wave) * 10) / 10 : 0) : null,
+            contextFillPercent: ctxBase > 0 ? clamp(Math.round((ctxBase - 8 + wave) * 10) / 10, 0, 100) : null,
+            latencyMs: Math.max(1, Math.round(latencyBase + wave)),
+        });
+    }
+    const recentCount = 18;
+    for (let i = 0; i < recentCount; i += 1) {
+        const tsMs = nowMs - (90 - i * 5) * 1000;
+        const wave = Math.cos(i * 0.55) * 1.8;
+        samples.push({
+            tsMs,
+            genTokPerSec: tpsBase > 0 ? (i >= 6 ? Math.round((tpsBase + wave) * 10) / 10 : 0) : null,
+            contextFillPercent: ctxBase > 0 ? clamp(Math.round((ctxBase + wave) * 10) / 10, 0, 100) : null,
+            latencyMs: Math.max(1, Math.round(latencyBase + Math.abs(wave * 1.4))),
+        });
+    }
+    return samples;
+}
 /**
  * Pure synthetic snapshots for offscreen visual tests and marketplace preview.png.
  * Zero live host data, hostnames, paths, or network calls.
  */
 export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
     const cfg = defaultPublicConfig();
+    if (state === "remote") {
+        return normalizeSnapshot({
+            ok: true,
+            fetchedAtMs: nowMs,
+            pollTier: "fast",
+            config: cfg,
+            gpu: {
+                vendor: "amd",
+                name: "Radeon 780M Integrated Graphics",
+                driver: "amdgpu",
+                unifiedMemory: true,
+                suspended: false,
+                vramUsedBytes: Math.round(1.1 * GIB),
+                vramTotalBytes: Math.round(8.0 * GIB),
+                gttUsedBytes: Math.round(1.3 * GIB),
+                gttTotalBytes: Math.round(46.6 * GIB),
+                poolUsedBytes: Math.round(2.4 * GIB),
+                poolTotalBytes: Math.round(54.6 * GIB),
+                aiGpuUsedBytes: 0,
+                aiVramUsedBytes: 0,
+                aiGttUsedBytes: 0,
+                busyPercent: 4,
+                tempC: 44,
+                powerWatts: 8.2,
+                clockMhz: 800,
+            },
+            system: {
+                cpuPercent: 9,
+                memTotalBytes: Math.round(54.6 * GIB),
+                memAvailableBytes: Math.round(41.2 * GIB),
+                memUsedBytes: Math.round(13.4 * GIB),
+                swapTotalBytes: Math.round(16.0 * GIB),
+                swapUsedBytes: 0,
+                aiRssAnonBytes: 0,
+            },
+            endpoints: [
+                {
+                    id: "workstation",
+                    name: "Remote GPU",
+                    kind: "llama-cpp",
+                    baseUrl: "https://gpu-host.example.test:9931",
+                    isLocal: false,
+                    reachable: true,
+                    mode: "router",
+                    lifecycle: "generating",
+                    activeModelId: "coder-moe-235b:Q4_K_M",
+                    models: [
+                        {
+                            id: "coder-moe-235b:Q4_K_M",
+                            displayName: "Coder MoE 235B (Q4_K_M)",
+                            status: "loaded",
+                            ctxSize: 262144,
+                            params: 235000000000,
+                            sizeBytes: Math.round(134.8 * GIB),
+                            estimatedMemBytes: Math.round(145.0 * GIB),
+                            observedMemBytes: 0,
+                            isFavorite: true,
+                            inputModalities: ["text"],
+                            outputModalities: ["text"],
+                            sidecars: [],
+                            source: "preset",
+                            cachedSpeed: {
+                                lastGenTokPerSec: 34.8,
+                                lastPromptTokPerSec: 418.2,
+                                minGenTokPerSec: 30.2,
+                                avgGenTokPerSec: 33.9,
+                                maxGenTokPerSec: 37.5,
+                                sampleCount: 19,
+                                updatedAtMs: nowMs,
+                            },
+                        },
+                        {
+                            id: "vision-chat-32b:Q6_K",
+                            displayName: "Vision Chat 32B (Q6_K)",
+                            status: "unloaded",
+                            ctxSize: 131072,
+                            params: 32000000000,
+                            sizeBytes: Math.round(26.4 * GIB),
+                            estimatedMemBytes: Math.round(28.5 * GIB),
+                            observedMemBytes: 0,
+                            isFavorite: false,
+                            inputModalities: ["text", "image"],
+                            outputModalities: ["text"],
+                            sidecars: ["mmproj"],
+                            source: "preset",
+                            cachedSpeed: null,
+                        },
+                    ],
+                    slots: [
+                        {
+                            id: 0,
+                            nCtx: 131072,
+                            usedTokens: 44564,
+                            fillPercent: 34.0,
+                            isProcessing: true,
+                        },
+                        {
+                            id: 1,
+                            nCtx: 131072,
+                            usedTokens: 16384,
+                            fillPercent: 12.5,
+                            isProcessing: false,
+                        },
+                    ],
+                    metrics: {
+                        promptTokPerSec: 418.2,
+                        genTokPerSec: 34.8,
+                        minGenTokPerSec: 30.2,
+                        avgGenTokPerSec: 33.9,
+                        maxGenTokPerSec: 37.5,
+                        requestsProcessing: 1,
+                        requestsDeferred: 0,
+                        nTokensMax: 44564,
+                        kvPreemptions: 0,
+                        promptTokensTotal: 48200,
+                        tokensPredictedTotal: 6410,
+                        kvCacheUsageRatio: 0.34,
+                        kvCacheTokens: 60948,
+                    },
+                    systemdUnit: "",
+                    systemdScope: "user",
+                    systemdState: "",
+                    systemdUnitInstalled: false,
+                    unloadBeforeLoad: true,
+                    latencyMs: 14,
+                    buildInfo: "b5412-a1b2c3d",
+                    totalSlots: 2,
+                    metricsAvailable: true,
+                    slotsAvailable: true,
+                    history: buildSyntheticEndpointHistory(nowMs, 34.8, 34.0, 14),
+                    error: "",
+                },
+                {
+                    id: "local",
+                    name: "Local llama.cpp",
+                    kind: "llama-cpp",
+                    baseUrl: "http://127.0.0.1:9931",
+                    isLocal: true,
+                    reachable: false,
+                    mode: "router",
+                    lifecycle: "stopped",
+                    activeModelId: "",
+                    models: [],
+                    slots: [],
+                    metrics: emptyMetrics(),
+                    systemdUnit: "",
+                    systemdScope: "user",
+                    systemdState: "",
+                    systemdUnitInstalled: false,
+                    unloadBeforeLoad: true,
+                    latencyMs: null,
+                    buildInfo: "",
+                    totalSlots: 0,
+                    metricsAvailable: null,
+                    slotsAvailable: null,
+                    history: [],
+                    error: "",
+                },
+            ],
+            processes: [],
+            history: [],
+            warning: "",
+            error: "",
+        });
+    }
     if (state === "nvidia") {
         return normalizeSnapshot({
             ok: true,
@@ -1091,7 +1434,14 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                     systemdUnit: "llama-router.service",
                     systemdScope: "user",
                     systemdState: "active",
+                    systemdUnitInstalled: true,
                     unloadBeforeLoad: true,
+                    latencyMs: 4,
+                    buildInfo: "b5412-a1b2c3d",
+                    totalSlots: 1,
+                    metricsAvailable: true,
+                    slotsAvailable: true,
+                    history: buildSyntheticEndpointHistory(nowMs, 68.4, 34.3, 4),
                     error: "",
                 },
             ],
@@ -1118,13 +1468,13 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
     }
     if (state === "pressure") {
         const base = buildPreviewSnapshot("generating", nowMs);
-        base.gpu.gttUsedBytes = Math.round(166.5 * GIB);
+        base.gpu.gttUsedBytes = Math.round(165.0 * GIB);
         base.gpu.poolUsedBytes = base.gpu.vramUsedBytes + base.gpu.gttUsedBytes;
-        base.gpu.aiGttUsedBytes = Math.round(161.2 * GIB);
+        base.gpu.aiGttUsedBytes = Math.round(160.0 * GIB);
         base.gpu.aiGpuUsedBytes = base.gpu.aiVramUsedBytes + base.gpu.aiGttUsedBytes;
-        base.system.memAvailableBytes = Math.round(8.4 * GIB);
+        base.system.memAvailableBytes = Math.round(10.5 * GIB);
         base.system.memUsedBytes = base.system.memTotalBytes - base.system.memAvailableBytes;
-        base.warning = "Unified GPU pool at 94% and available RAM below 12 GiB";
+        base.warning = "Unified GPU pool has 11.7 GiB free and available RAM below 16 GiB";
         return normalizeSnapshot(base);
     }
     if (state === "idle") {
@@ -1201,7 +1551,14 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                     systemdUnit: "llama-router.service",
                     systemdScope: "user",
                     systemdState: "active",
+                    systemdUnitInstalled: true,
                     unloadBeforeLoad: true,
+                    latencyMs: 4,
+                    buildInfo: "b5412-a1b2c3d",
+                    totalSlots: 1,
+                    metricsAvailable: true,
+                    slotsAvailable: true,
+                    history: buildSyntheticEndpointHistory(nowMs, 68.4, 34.3, 4),
                     error: "",
                 },
             ],
@@ -1243,7 +1600,14 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                     systemdUnit: "llama-router.service",
                     systemdScope: "user",
                     systemdState: "inactive",
+                    systemdUnitInstalled: true,
                     unloadBeforeLoad: true,
+                    latencyMs: null,
+                    buildInfo: "",
+                    totalSlots: 0,
+                    metricsAvailable: null,
+                    slotsAvailable: null,
+                    history: [],
                     error: "Connection refused on http://127.0.0.1:9931",
                 },
             ],
@@ -1258,7 +1622,13 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
         ok: true,
         fetchedAtMs: nowMs,
         pollTier: isGenerating ? "fast" : "active",
-        config: cfg,
+        config: {
+            ...cfg,
+            warnGpuAvailableGib: 16,
+            urgentGpuAvailableGib: 8,
+            warnRamAvailableGib: 16,
+            urgentRamAvailableGib: 8,
+        },
         gpu: {
             vendor: "amd",
             name: "Radeon 8065S Unified APU",
@@ -1384,11 +1754,22 @@ export function buildPreviewSnapshot(state, nowMs = 1797930000000) {
                     requestsDeferred: 0,
                     nTokensMax: 74200,
                     kvPreemptions: 0,
+                    promptTokensTotal: 38420,
+                    tokensPredictedTotal: 4910,
+                    kvCacheUsageRatio: 0.283,
+                    kvCacheTokens: 74200,
                 },
                 systemdUnit: "llama-router.service",
                 systemdScope: "user",
                 systemdState: "active",
+                systemdUnitInstalled: true,
                 unloadBeforeLoad: true,
+                latencyMs: 3,
+                buildInfo: "b5412-a1b2c3d",
+                totalSlots: 1,
+                metricsAvailable: true,
+                slotsAvailable: true,
+                history: buildSyntheticEndpointHistory(nowMs, isGenerating ? 26.4 : 0, 28.3, 3),
                 error: "",
             },
         ],
