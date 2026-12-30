@@ -1,6 +1,6 @@
 {
   "name": "omarchy-local-ai-monitor",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Omarchy shell bar widget for monitoring local AI inference engines alongside AMD APU (VRAM + GTT) and NVIDIA discrete GPU memory.",
   "license": "MIT",
