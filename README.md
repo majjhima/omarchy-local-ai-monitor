@@ -152,14 +152,14 @@ omp-local() {
     | jq -r '.data[] | select(.status.value == "loaded") | .id' \
     | head -n 1)
   if [[ -n "$active" ]]; then
-    omp --model="local-llama/$active" "$@"
+    omp --model="llama.cpp/$active" "$@"
   else
     omp "$@"
   fi
 }
 ```
 
-The same pattern works with `pi` (e.g., `pi --model="local-llama/$active" "$@"`) and other CLI agent harnesses, and can point at a remote HTTPS router endpoint (`https://gpu-host.example.test:9931/v1/models`) from laptops. Because `GET /v1/models` is read-only, checking the active model will not trigger `--models-autoload`.
+The same pattern works with `pi` (e.g., `pi --model="llama.cpp/$active" "$@"`) and other CLI agent harnesses, and can point at a remote HTTPS router endpoint (`https://gpu-host.example.test:9931/v1/models`) from laptops. Because `GET /v1/models` is read-only, checking the active model will not trigger `--models-autoload`.
 
 ## Shortcuts
 
